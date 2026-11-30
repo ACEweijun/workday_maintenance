@@ -379,6 +379,23 @@ window.MW = (function () {
 
   // 通用加载骨架：两页 load() 的 busy/snapshot/重试逻辑完全相同，业务差异用回调注入。
   // opts: { validate(d)->bool, onData(d), render() }
+  // HA 手机 App 的 iframe 面板首次渲染后，触摸滚动上下文有时没建立，
+  // 用户点一下（触发 DOM 重绘）才能滑。这里在首次 render 后主动做一次
+  // 无感的布局重算（body 高度 ±1px 再还原），模拟那次"点一下"。只做一次。
+  var scrollKicked = false;
+  function scrollKick() {
+    if (scrollKicked) return;
+    scrollKicked = true;
+    try {
+      var b = document.body;
+      var h = b.style.height;
+      b.style.height = (b.offsetHeight - 1) + 'px';
+      void b.offsetHeight;  // 强制回流
+      if (h) { b.style.height = h; } else { b.style.height = ''; }
+      window.dispatchEvent(new Event('resize'));
+    } catch (e) { /* 老浏览器不支持就算了，不影响功能 */ }
+  }
+
   function createLoader(opts) {
     var busy = false, retries = 0;
     function retryLoad() {
@@ -399,6 +416,7 @@ window.MW = (function () {
         opts.onData(d);
         api.setReady(true);
         opts.render();
+        scrollKick();
       }).catch(function (e) {
         api.setReady(false);
         api.toast('加载失败：' + e.message + '，自动重试中', true);
@@ -426,6 +444,7 @@ window.MW = (function () {
     toast: toast, setReady: setReady, today: today, dateOf: dateOf,
     dayDiff: dayDiff, start: start, broadcast: broadcast, isHA: isHA,
     bindDateFields: bindDateFields, createLoader: createLoader, createArmDel: createArmDel,
+    scrollKick: scrollKick,
     pushFormHtml: pushFormHtml, bindPushForm: bindPushForm,
     fillPushForm: fillPushForm, readPushForm: readPushForm
   };
