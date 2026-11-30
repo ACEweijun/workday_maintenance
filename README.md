@@ -27,6 +27,11 @@
 | **我的工作日** | 月历、统计卡、待办、纪念日、自定义工作日、维护到期 |
 | **维护台账** | 加项目、加维护小项（间隔天数+计数）、记一次维护、看历史、导出 |
 
+### 维护台账页面怎么用（重点）
+
+- **维护小项不用了**：编辑小项时勾选「**禁用这个小项**」——它不再提醒、按状态排到列表最后、整行灰化加删除线并标「已禁用」。想恢复，点它右边的「**恢复**」按钮即可。
+- **记一次维护**：点小项名称下方的按钮或空白处，填日期（和里程）即可。
+
 ### 我的工作日页面怎么用（重点）
 
 - **改某天上班还是休息**：在那个格子上 **点右键**（手机**长按**）→ 菜单最顶上会出现「标为上班」或「标为休息」→ 点它。
@@ -69,6 +74,7 @@ maintenance: 全部维护项目（小项 + 历史）
 |---|---|
 | `binary_sensor.workday_maintenance_today` / `tomorrow` | 今天 / 明天是否上班（真/假） |
 | `sensor.workday_maintenance_left` / `total` / `month_progress` | 本月剩余 / 总数 / 进度 |
+| `sensor.workday_maintenance_left_total` | 本月剩余/总数合并展示（如 `8/21`，属性带 left/total/percent） |
 | `sensor.workday_maintenance_next_holiday` | 距下个节假日 |
 | `sensor.workday_maintenance_due_maintenance` | 到期维护项数，属性带到期清单 |
 | `sensor.workday_maintenance_today_tasks` | 今天要做的事：待办 + 已到期维护 |
@@ -136,12 +142,13 @@ const.py             所有常量。被几乎所有模块依赖，改一个名�
 6. **日历交互是刻意设计的**：单击只选中；切班休在菜单顶部按钮（`data-mdayset`）；翻月**只左右**——上下滑必须留给页面滚动，
    否则手机上滑翻月会带着整页滚。四个折叠项收在 `morePanel` 里由 `moreToggle` 统一控制。改手势前先看 `TestCalendarGestures`。
 7. **mijia 相关 md 是一次性快照**：`mijia_*.md` 是米家重配时的快照/方案，不是集成运行时文件，别当依赖。
+8. **手机 App 里 iframe 面板首次滑不动**：HA 前端已知问题（frontend#55153）——首次渲染后滚动上下文没建立，用户点一下触发 DOM 重绘才恢复。`shared.css` 让 html/body 成为滚动容器，`shared.js` 的 `scrollKick()` 在首次 render 后做一次无感布局重算。**别删这两处**，否则手机上又得点一下才能滑。
 
 ### 前端定制
 
 - **格子颜色**：`frontend/shared.css` 顶部「日历格子颜色配置区」——上班 / 休息 / 标休 / 标班四组 + 红边色，浅色 / 深色主题各一份。
 - **本地预览**：`frontend/demo-data.js` 是虚拟数据层，非 HA 环境打开页面时自动加载，部署到 HA 后自动失效。改排版 → 刷新即见效果。
-- **移动端**：620px 断点；日历只左右滑翻月，上下滑滚页面；"更多设置"收纳次要区块。
+- **移动端**：620px 断点；日历只左右滑翻月，上下滑滚页面；"更多设置"收纳次要区块；iframe 面板首次滑不动由 `shared.js` 的 `scrollKick()` + `shared.css` 滚动容器修复。
 
 ### 改完自检
 
