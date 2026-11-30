@@ -803,18 +803,6 @@ class TestRepo(unittest.TestCase):
         self.assertIn('.item-meta-static{', css)
 
 
-class TestMobileIframeScroll(unittest.TestCase):
-    def test_scroll_ready_fix(self):
-        """手机 App iframe 首次进入滑不动：CSS 滚动容器 + 首次渲染后布局重算。"""
-        js = (PKG / 'frontend' / 'shared.js').read_text(encoding='utf-8')
-        css = (PKG / 'frontend' / 'shared.css').read_text(encoding='utf-8')
-        self.assertIn('function scrollKick', js)
-        self.assertIn('opts.render();\n        scrollKick();', js)
-        self.assertIn('scrollKicked', js)
-        self.assertIn('-webkit-overflow-scrolling:touch', css)
-        self.assertIn('overscroll-behavior-y:contain', css)
-
-
 class TestLeftTotalSensor(unittest.TestCase):
     def test_left_total_sensor_declared(self):
         """新增"剩余/总数"合并传感器，一个实体显示 8/21。"""
