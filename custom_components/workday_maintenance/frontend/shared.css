@@ -24,10 +24,6 @@
 .dark{--bg:#15171a;--surface:#1e2126;--text:#e9eaec;--muted:#9aa0a6;--line:rgba(255,255,255,.14);--accent:#7fb0f2;--accent-soft:#1e3553;--danger:#f08a80;--danger-soft:#452422;--warn:#e8b866;--warn-soft:#3d3220;--ok:#6cc79c;--ok-soft:#18392c;--soft:#262a30;--inset:rgba(0,0,0,.24);--radius:12px}
 *{box-sizing:border-box}
 html,body{margin:0;padding:0;background:var(--bg);color:var(--text)}
-/* iframe 面板在 HA 手机 App 里首次触摸会被外层吞掉（点一下才能滑）。
-   让 iframe 自己成为明确的滚动容器，手指可直接滑动。 */
-html{height:100%;overflow-y:auto;-webkit-overflow-scrolling:touch;overscroll-behavior-y:contain}
-body{min-height:100%;overflow-y:auto;-webkit-overflow-scrolling:touch;overscroll-behavior-y:contain}
 body{font-family:-apple-system,BlinkMacSystemFont,"Segoe UI","PingFang SC","Microsoft YaHei",sans-serif;font-size:14px;line-height:1.5}
 button,input,textarea,select{font:inherit;color:inherit}
 button{cursor:pointer;border:.5px solid var(--line);background:var(--surface);border-radius:8px;padding:6px 12px}
