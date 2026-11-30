@@ -803,6 +803,18 @@ class TestRepo(unittest.TestCase):
         self.assertIn('.item-meta-static{', css)
 
 
+class TestLeftTotalSensor(unittest.TestCase):
+    def test_left_total_sensor_declared(self):
+        """新增"剩余/总数"合并传感器，一个实体显示 8/21。"""
+        c = const
+        self.assertEqual(c.ENTITY_LEFT_TOTAL, 'sensor.workday_maintenance_left_total')
+        s = (PKG / 'sensor.py').read_text(encoding='utf-8')
+        self.assertIn('class LeftTotalSensor', s)
+        self.assertIn('LeftTotalSensor(coordinator, entry)', s)
+        self.assertIn('return f"{left}/{total}"', s)
+        self.assertIn('ENTITY_LEFT_TOTAL', s)
+
+
 class TestNewDaySensors(unittest.TestCase):
     def test_entity_ids_declared(self):
         c = const
