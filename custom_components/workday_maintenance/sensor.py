@@ -11,7 +11,8 @@ from homeassistant.helpers.entity_platform import AddEntitiesCallback
 from homeassistant.helpers.update_coordinator import CoordinatorEntity
 
 from .const import (
-    DOMAIN, ENTITY_DUE_MAINTENANCE, ENTITY_LEFT, ENTITY_NEXT_HOLIDAY,
+    DOMAIN, ENTITY_DUE_MAINTENANCE, ENTITY_LEFT, ENTITY_LEFT_TOTAL,
+    ENTITY_NEXT_HOLIDAY,
     ENTITY_PROGRESS, ENTITY_TODAY_DATE, ENTITY_TODAY_TASKS,
     ENTITY_TODAY_WEEKDAY, ENTITY_TOTAL,
 )
@@ -23,6 +24,7 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry,
     coordinator: MergedCoordinator = hass.data[DOMAIN][entry.entry_id]
     async_add_entities([
         LeftSensor(coordinator, entry), TotalSensor(coordinator, entry),
+        LeftTotalSensor(coordinator, entry),
         ProgressSensor(coordinator, entry), NextHolidaySensor(coordinator, entry),
         DueMaintenanceSensor(coordinator, entry), TodayTasksSensor(coordinator, entry),
         TodayDateSensor(coordinator, entry), TodayWeekdaySensor(coordinator, entry),
@@ -91,6 +93,37 @@ class TotalSensor(Base):
     @property
     def native_value(self):
         return (self.wd.get("stats") or {}).get("total")
+
+
+class LeftTotalSensor(Base):
+    """本月剩余/总数合并展示（如 "8/21"），与前端统计卡一致。"""
+    _attr_name = "本月工作日剩余/总数"
+    _attr_icon = "mdi:calendar-range"
+
+    def __init__(self, coordinator, entry):
+        super().__init__(coordinator, entry)
+        self.entity_id = ENTITY_LEFT_TOTAL
+        self._attr_unique_id = f"{entry.entry_id}_left_total"
+
+    @property
+    def native_value(self):
+        stats = self.wd.get("stats") or {}
+        left, total = stats.get("left"), stats.get("total")
+        if left is None or total is None:
+            return None
+        return f"{left}/{total}"
+
+    @property
+    def extra_state_attributes(self):
+        stats = self.wd.get("stats") or {}
+        return {
+            "left": stats.get("left"),
+            "total": stats.get("total"),
+            "passed": stats.get("passed"),
+            "percent": stats.get("percent"),
+            "month": stats.get("month"),
+            "date": (self.coordinator.data or {}).get("today"),
+        }
 
 
 class ProgressSensor(Base):
