@@ -818,21 +818,31 @@ class TestLeftTotalSensor(unittest.TestCase):
 class TestNewDaySensors(unittest.TestCase):
     def test_entity_ids_declared(self):
         c = const
-        self.assertEqual(c.ENTITY_TODAY, 'binary_sensor.workday_maintenance_today')
-        self.assertEqual(c.ENTITY_TOMORROW, 'binary_sensor.workday_maintenance_tomorrow')
+        self.assertEqual(c.ENTITY_TODAY, 'sensor.workday_maintenance_today')
+        self.assertEqual(c.ENTITY_TOMORROW, 'sensor.workday_maintenance_tomorrow')
         self.assertEqual(c.ENTITY_TODAY_DATE, 'sensor.workday_maintenance_today_date')
         self.assertEqual(c.ENTITY_TODAY_WEEKDAY, 'sensor.workday_maintenance_today_weekday')
 
     def test_redundant_rest_sensor_removed(self):
-        """'今天是否休息日'是'是否工作日'取反，冗余实体已删除。"""
+        """'今天是否休息日'冗余实体已删除；today/tomorrow 已迁到 sensor 平台。"""
         b = (PKG / 'binary_sensor.py').read_text(encoding='utf-8')
         c = (PKG / 'const.py').read_text(encoding='utf-8')
         self.assertNotIn('TodayRestSensor', b)
         self.assertNotIn('ENTITY_TODAY_REST', b)
         self.assertNotIn('ENTITY_TODAY_REST', c)
         self.assertNotIn('今天是否休息日', b)
-        self.assertIn('TodaySensor(coordinator, entry)', b)
-        self.assertIn('TomorrowSensor(coordinator, entry)', b)
+        self.assertIn('已迁移', b)  # binary_sensor.py 现在是占位说明
+
+    def test_workday_yes_no_sensor(self):
+        """today/tomorrow 改为文本传感器，输出"是"/"否"，平台改 sensor。"""
+        s = (PKG / 'sensor.py').read_text(encoding='utf-8')
+        init = (PKG / '__init__.py').read_text(encoding='utf-8')
+        self.assertIn('class WorkdayTodaySensor', s)
+        self.assertIn('class WorkdayTomorrowSensor', s)
+        self.assertIn('return "是" if bool(self.wd.get(key)) else "否"', s)
+        self.assertIn('WorkdayTodaySensor(coordinator, entry)', s)
+        self.assertIn('WorkdayTomorrowSensor(coordinator, entry)', s)
+        self.assertNotIn('Platform.BINARY_SENSOR', init)
 
     def test_sensor_registers_date_and_weekday(self):
         s = (PKG / 'sensor.py').read_text(encoding='utf-8')
