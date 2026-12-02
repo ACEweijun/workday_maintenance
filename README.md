@@ -72,7 +72,7 @@ maintenance: 全部维护项目（小项 + 历史）
 
 | 实体 ID | 说明 |
 |---|---|
-| `binary_sensor.workday_maintenance_today` / `tomorrow` | 今天 / 明天是否上班（真/假） |
+| `sensor.workday_maintenance_today` / `tomorrow` | 今天 / 明天是否上班（显示是/否） |
 | `sensor.workday_maintenance_left` / `total` / `month_progress` | 本月剩余 / 总数 / 进度 |
 | `sensor.workday_maintenance_left_total` | 本月剩余/总数合并展示（如 `8/21`，属性带 left/total/percent） |
 | `sensor.workday_maintenance_next_holiday` | 距下个节假日 |
@@ -142,6 +142,8 @@ const.py             所有常量。被几乎所有模块依赖，改一个名�
 6. **日历交互是刻意设计的**：单击只选中；切班休在菜单顶部按钮（`data-mdayset`）；翻月**只左右**——上下滑必须留给页面滚动，
    否则手机上滑翻月会带着整页滚。四个折叠项收在 `morePanel` 里由 `moreToggle` 统一控制。改手势前先看 `TestCalendarGestures`。
 7. **mijia 相关 md 是一次性快照**：`mijia_*.md` 是米家重配时的快照/方案，不是集成运行时文件，别当依赖。
+
+9. **today/tomorrow 已迁到 sensor 平台**：早期是 binary_sensor（显示开启/关闭），现改为 sensor 输出是/否文本。entity_id 从 `binary_sensor.*` 变成 `sensor.*`；`binary_sensor.py` 现在是空的占位文件，别以为丢了。
 
 ### 前端定制
 
