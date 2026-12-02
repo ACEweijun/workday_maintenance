@@ -12,7 +12,7 @@ from homeassistant.helpers.update_coordinator import CoordinatorEntity
 
 from .const import (
     DOMAIN, ENTITY_DUE_MAINTENANCE, ENTITY_LEFT, ENTITY_LEFT_TOTAL,
-    ENTITY_NEXT_HOLIDAY,
+    ENTITY_NEXT_HOLIDAY, ENTITY_TODAY, ENTITY_TOMORROW,
     ENTITY_PROGRESS, ENTITY_TODAY_DATE, ENTITY_TODAY_TASKS,
     ENTITY_TODAY_WEEKDAY, ENTITY_TOTAL,
 )
@@ -23,6 +23,7 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry,
                             async_add_entities: AddEntitiesCallback) -> None:
     coordinator: MergedCoordinator = hass.data[DOMAIN][entry.entry_id]
     async_add_entities([
+        WorkdayTodaySensor(coordinator, entry), WorkdayTomorrowSensor(coordinator, entry),
         LeftSensor(coordinator, entry), TotalSensor(coordinator, entry),
         LeftTotalSensor(coordinator, entry),
         ProgressSensor(coordinator, entry), NextHolidaySensor(coordinator, entry),
@@ -49,6 +50,46 @@ class Base(CoordinatorEntity[MergedCoordinator], SensorEntity):
     @property
     def mt(self) -> dict:
         return (self.coordinator.data or {}).get("maintenance", {})
+
+
+class _WorkdayBase(Base):
+    """今天/明天是否工作日：输出"是"/"否"文本。"""
+    _attr_icon = "mdi:briefcase-check"
+
+    def _yes_no(self, key: str) -> str:
+        return "是" if bool(self.wd.get(key)) else "否"
+
+
+class WorkdayTodaySensor(_WorkdayBase):
+    _attr_name = "今天是否工作日"
+
+    def __init__(self, coordinator, entry):
+        super().__init__(coordinator, entry)
+        self.entity_id = ENTITY_TODAY
+        self._attr_unique_id = f"{entry.entry_id}_today"
+
+    @property
+    def native_value(self):
+        return self._yes_no("today_work")
+
+    @property
+    def extra_state_attributes(self):
+        return {"date": (self.coordinator.data or {}).get("today"),
+                "label": self.wd.get("today_label")}
+
+
+class WorkdayTomorrowSensor(_WorkdayBase):
+    _attr_name = "明天是否工作日"
+    _attr_icon = "mdi:briefcase-clock"
+
+    def __init__(self, coordinator, entry):
+        super().__init__(coordinator, entry)
+        self.entity_id = ENTITY_TOMORROW
+        self._attr_unique_id = f"{entry.entry_id}_tomorrow"
+
+    @property
+    def native_value(self):
+        return self._yes_no("tomorrow_work")
 
 
 class LeftSensor(Base):
