@@ -50,7 +50,7 @@ def _frontend_version() -> str:
     return _FRONTEND_CACHE.get("version", "0")
 
 
-PLATFORMS = [Platform.SENSOR, Platform.BINARY_SENSOR, Platform.CALENDAR]
+PLATFORMS = [Platform.SENSOR, Platform.CALENDAR]
 # demo-data.js 也在页面中被引用：本地预览时提供虚拟数据，HA 下脚本自检测失效。
 # 必须放进白名单，否则 HA 会返回 404 并在浏览器控制台报错。
 _FRONTEND_FILES = frozenset({
