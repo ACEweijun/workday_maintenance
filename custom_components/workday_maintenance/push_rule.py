@@ -8,9 +8,11 @@
 
 优先级：mode=off 不发；mode=inherit 用全局；mode=custom 用自身字段覆盖全局。
 """
+
 from __future__ import annotations
 
 import re
+
 
 MODE_INHERIT = "inherit"
 MODE_CUSTOM = "custom"
@@ -30,8 +32,7 @@ def normalize_push(value) -> dict:
     if mode == MODE_CUSTOM:
         days = value.get("advance_days")
         if isinstance(days, list):
-            clean = sorted({int(x) for x in days
-                            if str(x).lstrip('-').isdigit() and 0 <= int(x) <= 365})
+            clean = sorted({int(x) for x in days if str(x).lstrip("-").isdigit() and 0 <= int(x) <= 365})
             if clean:
                 out["advance_days"] = clean
         t = str(value.get("time") or "")
@@ -62,6 +63,6 @@ def resolve_push(global_cfg: dict, item: dict) -> dict | None:
 def push_fingerprint(rule: dict) -> str:
     """规则指纹：规则任何变化都改变去重 key，避免改规则后当天不补推。"""
     import hashlib
-    raw = "|".join(f"{k}={rule.get(k)}" for k in
-                   ("mode", "advance_days", "time", "weekday", "enabled"))
+
+    raw = "|".join(f"{k}={rule.get(k)}" for k in ("mode", "advance_days", "time", "weekday", "enabled"))
     return hashlib.md5(raw.encode("utf-8")).hexdigest()[:8]

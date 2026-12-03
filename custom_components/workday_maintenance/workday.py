@@ -1,4 +1,5 @@
 """工作日、调休、待办、纪念日的纯逻辑，不依赖 Home Assistant。"""
+
 from __future__ import annotations
 
 import calendar
@@ -135,8 +136,9 @@ def classify(day: dt.date, holidays: dict, custom_work: set, custom_rest: set) -
     return day.weekday() < 5, ""
 
 
-def month_stats(year: int, month: int, today: dt.date, holidays: dict,
-                custom_work: set, custom_rest: set) -> dict:
+def month_stats(
+    year: int, month: int, today: dt.date, holidays: dict, custom_work: set, custom_rest: set
+) -> dict:
     cur = dt.date(year, month, 1)
     end = (cur.replace(day=28) + dt.timedelta(days=4)).replace(day=1)
     total = 0
@@ -283,7 +285,7 @@ def parse_todos(text) -> list[dict]:
 def todos_text(todos) -> str:
     lines = []
     for t in todos or []:
-        lines.append(f"{'[x] ' if t.get('done') else ''}{t.get('date','')} {t.get('text','')}")
+        lines.append(f"{'[x] ' if t.get('done') else ''}{t.get('date', '')} {t.get('text', '')}")
     return "\n".join(lines)
 
 
@@ -305,13 +307,12 @@ def parse_anniversaries(text) -> list[dict]:
                 dt.date.fromisoformat(date[:10])
         except ValueError:
             continue
-        out.append({"id": _uid("a", name, date), "name": name,
-                    "date": date, "repeat": repeat})
+        out.append({"id": _uid("a", name, date), "name": name, "date": date, "repeat": repeat})
     return out
 
 
 def anniversaries_text(items) -> str:
-    return "\n".join(f"{i.get('name','')}: {i.get('date','')}" for i in items or [])
+    return "\n".join(f"{i.get('name', '')}: {i.get('date', '')}" for i in items or [])
 
 
 def clean_todos(todos, today: dt.date) -> list[dict]:

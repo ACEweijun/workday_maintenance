@@ -1,4 +1,5 @@
 """单一协调器：组装两个模块的数据，广播变更事件。"""
+
 from __future__ import annotations
 
 import asyncio
@@ -8,6 +9,7 @@ import logging
 from pathlib import Path
 
 from homeassistant.core import HomeAssistant
+from homeassistant.exceptions import HomeAssistantError
 from homeassistant.helpers.aiohttp_client import async_get_clientsession
 from homeassistant.helpers.update_coordinator import DataUpdateCoordinator
 from homeassistant.util import dt as dt_util
@@ -15,10 +17,25 @@ from homeassistant.util import dt as dt_util
 from . import maintenance as mnt
 from . import workday as wd
 from .const import (
-    CONF_HOLIDAY_URL, CONF_SOON_DAYS, DEFAULT_HOLIDAY_URL, DEFAULT_SOON_DAYS,
-    DOMAIN, EVENT_UPDATED, HOLIDAY_FALLBACK_URLS, SCOPE_ALL,
+    BACKUP_DIR,
+    CONF_AUTO_BACKUP,
+    CONF_HOLIDAY_URL,
+    CONF_SOON_DAYS,
+    DEFAULT_HOLIDAY_URL,
+    DEFAULT_SOON_DAYS,
+    DOMAIN,
+    EVENT_UPDATED,
+    HOLIDAY_FALLBACK_URLS,
+    SCOPE_MAINTENANCE,
 )
-from .store import MergedStore, SettingsStore
+from .store import (
+    MergedStore,
+    SettingsStore,
+    TrashStore,
+    build_archive,
+    write_backup_file,
+)
+
 
 _LOGGER = logging.getLogger(__name__)
 
@@ -29,6 +46,8 @@ class MergedCoordinator(DataUpdateCoordinator):
         self.entry = entry
         self.store = MergedStore(hass)
         self.settings_store = SettingsStore(hass)
+        self.trash = TrashStore(hass)
+        self._net_retry_day: dt.date | None = None  # 当天已重试过网络源
         self._settings = None  # 启动/首次访问时加载
         self._holidays: dict[int, dict] = {}
         self._sources: dict[int, str] = {}
@@ -113,7 +132,11 @@ class MergedCoordinator(DataUpdateCoordinator):
                 self._holidays[year] = wd.parse_year_text(text)
                 self._sources[year] = "manual"
                 continue
-            if year in self._holidays:
+            # 已有网络数据的年份不再重拉；但落在快照/兜底的年份每天重试一次网络源，
+            # 否则次年安排公布后仍一直用旧快照（直到手动 refresh_data）。
+            if year in self._holidays and (
+                self._sources.get(year) == "network" or self._net_retry_day == now
+            ):
                 continue
             # 依次尝试各网络源，任一返回有效数据即用
             session = async_get_clientsession(self.hass)
@@ -144,6 +167,7 @@ class MergedCoordinator(DataUpdateCoordinator):
             self._holidays[year] = {"off": set(), "makeup": set(), "names": {}}
             self._sources[year] = "fallback"
             _LOGGER.warning("%s 年放假数据全部来源不可用，按周末规则降级", year)
+        self._net_retry_day = now
 
     def _holidays_for(self, year: int) -> dict:
         base = self._holidays.get(year) or {"off": set(), "makeup": set(), "names": {}}
@@ -167,17 +191,14 @@ class MergedCoordinator(DataUpdateCoordinator):
         anniversaries = raw["workday"].get("anniversaries") or []
 
         today_work, today_label = wd.classify(now, holidays, custom_work, custom_rest)
-        tomorrow_work, _ = wd.classify(now + dt.timedelta(days=1), holidays,
-                                       custom_work, custom_rest)
-        stats = wd.month_stats(now.year, now.month, now, holidays,
-                               custom_work, custom_rest)
+        tomorrow_work, _ = wd.classify(now + dt.timedelta(days=1), holidays, custom_work, custom_rest)
+        stats = wd.month_stats(now.year, now.month, now, holidays, custom_work, custom_rest)
         holiday = wd.next_holiday(now, holidays)
         event = wd.next_special_day(now, holidays, anniversaries)
         projects = raw["maintenance"].get("projects") or []
         summaries = [mnt.project_summary(p, now, self.soon_days) for p in projects]
         due_items = mnt.all_due_items(projects, now, self.soon_days)
-        tasks_today = sum(1 for t in todos if t.get("date") == now.isoformat()
-                          and not t.get("done"))
+        tasks_today = sum(1 for t in todos if t.get("date") == now.isoformat() and not t.get("done"))
         tasks_today += sum(1 for d in due_items if d["status"] == "due")
 
         return {
@@ -217,17 +238,20 @@ class MergedCoordinator(DataUpdateCoordinator):
         await self.async_refresh()
         return {"sources": dict(self._sources)}
 
-    async def async_mutate(self, scope: str, fn):
-        # 所有写盘都收敛在这把锁内：load -> fn -> 清理 -> save -> refresh。
+    async def async_mutate(self, scope: str, fn, *, before_save=None):
+        # 所有写盘都收敛在这把锁内：load -> fn -> 清理 -> (before_save) -> save -> refresh。
         # 读路径(_async_update_data)只读不写，杜绝并发刷新覆盖用户写入。
+        # before_save 在主数据落盘前执行（如把被删项目送进回收站）：它失败则主数据也不保存，
+        # 不会出现"项目删了但回收站没存"的情况。
         async with self._lock:
             raw = await self.store.async_load()
             result = fn(raw)
             # 顺带把过期 todo 的清理结果落盘（读路径只过滤不保存）
-            cleaned = wd.clean_todos(raw["workday"].get("todos") or [],
-                                     dt_util.now().date())
+            cleaned = wd.clean_todos(raw["workday"].get("todos") or [], dt_util.now().date())
             if cleaned != raw["workday"].get("todos"):
                 raw["workday"]["todos"] = cleaned
+            if before_save is not None:
+                await before_save(result)
             await self.store.async_save(raw)
             await self.async_refresh()
             self.hass.bus.async_fire(EVENT_UPDATED, {"scope": scope})
@@ -239,21 +263,66 @@ class MergedCoordinator(DataUpdateCoordinator):
         async with self._lock:
             raw = await self.store.async_load()
             now = dt_util.now().date()
-            due = mnt.all_due_items(raw["maintenance"].get("projects") or [],
-                                    now, self.soon_days)
-            todos = [t for t in raw["workday"].get("todos", [])
-                     if not str(t.get("id", "")).startswith("sync_")]
+            due = mnt.all_due_items(raw["maintenance"].get("projects") or [], now, self.soon_days)
+            todos = [
+                t for t in raw["workday"].get("todos", []) if not str(t.get("id", "")).startswith("sync_")
+            ]
+            # 用户已勾完成的同步项原样保留，否则每天凌晨重建时会"复活"。
+            done_ids = {
+                str(t.get("id"))
+                for t in raw["workday"].get("todos", [])
+                if str(t.get("id", "")).startswith("sync_") and t.get("done")
+            }
+            todos.extend(t for t in raw["workday"].get("todos", []) if str(t.get("id", "")) in done_ids)
             added = 0
             for item in due:
-                day = min(item["due_date"], now.isoformat()) if item["status"] == "due" \
-                    else item["due_date"]
-                todos.append({
-                    "id": "sync_" + str(item["slug"]) + "_" + str(item["item_id"]),
-                    "date": day,
-                    "text": f"[维护] {item['project']} · {item['name']}",
-                    "done": False,
-                })
+                sync_id = "sync_" + str(item["slug"]) + "_" + str(item["item_id"])
+                if sync_id in done_ids:
+                    continue
+                day = min(item["due_date"], now.isoformat()) if item["status"] == "due" else item["due_date"]
+                todos.append(
+                    {
+                        "id": sync_id,
+                        "date": day,
+                        "text": f"[维护] {item['project']} · {item['name']}",
+                        "done": False,
+                    }
+                )
                 added += 1
             raw["workday"]["todos"] = todos
             await self.store.async_save(raw)
         return added
+
+    async def async_restore_from_trash(self, slug: str) -> None:
+        """从回收站取回项目并写回主数据；两步在同一把锁内，取不到就不写。"""
+        now = dt_util.now().date()
+        async with self._lock:
+            raw = await self.store.async_load()
+            if any(p.get("slug") == slug for p in raw["maintenance"]["projects"]):
+                raise HomeAssistantError(f"已存在同名项目：{slug}，请先删除或改名后再恢复")
+            items = mnt.trash_prune(await self.trash.async_load(), now)
+            rest, project = mnt.trash_pop(items, slug)
+            if project is None:
+                raise HomeAssistantError(f"回收站里没有这个项目：{slug}")
+            raw["maintenance"]["projects"].append(project)
+            await self.trash.async_save(rest)
+            await self.store.async_save(raw)
+            await self.async_refresh()
+            self.hass.bus.async_fire(EVENT_UPDATED, {"scope": SCOPE_MAINTENANCE})
+
+    # ── 自动备份 ─────────────────────────────────────────────
+    @property
+    def auto_backup(self) -> bool:
+        return bool(self.entry.options.get(CONF_AUTO_BACKUP, True))
+
+    async def async_write_backup(self) -> str | None:
+        """把完整存档写到 config 下的备份目录，只保留最近 BACKUP_KEEP 份。"""
+        raw = await self.store.async_load()
+        today = dt_util.now().date().isoformat()
+        data = build_archive(raw, today)
+        folder = Path(self.hass.config.path(BACKUP_DIR))
+        return await self.hass.async_add_executor_job(self._write_backup_file, data, today, folder)
+
+    @staticmethod
+    def _write_backup_file(data: dict, today: str, folder) -> str:
+        return write_backup_file(data, folder, today)

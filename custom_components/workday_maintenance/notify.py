@@ -2,9 +2,11 @@
 
 独立模块，不依赖前端；由 coordinator 的定时任务与服务调用。
 """
+
 from __future__ import annotations
 
 import datetime as dt
+import json
 import logging
 
 from homeassistant.core import HomeAssistant
@@ -12,10 +14,24 @@ from homeassistant.helpers.aiohttp_client import async_get_clientsession
 from homeassistant.util import dt as dt_util
 
 from . import maintenance as mnt
-from . import workday as wd
 from . import push_rule as pr
+from . import workday as wd
+
 
 _LOGGER = logging.getLogger(__name__)
+TOKEN_MASK = "****"
+
+
+def mask_token(token) -> str:
+    """token 打码：只露末 4 位；短 token 全遮。"""
+    text = str(token or "")
+    if not text:
+        return ""
+    return TOKEN_MASK + text[-4:] if len(text) > 4 else TOKEN_MASK
+
+
+def is_masked(token) -> bool:
+    return str(token or "").startswith(TOKEN_MASK)
 
 
 class NotifyManager:
@@ -25,7 +41,13 @@ class NotifyManager:
         self.store = coordinator.settings_store
 
     async def get_settings(self) -> dict:
-        return await self.store.async_load()
+        """给前端/服务用的设置：token 打码、不外带推送去重表。"""
+        settings = await self.store.async_load()
+        public = json.loads(json.dumps(settings, ensure_ascii=False))
+        public.pop("sent", None)
+        cfg = public.get("magicpush") or {}
+        cfg["token"] = mask_token(cfg.get("token"))
+        return public
 
     async def save_settings(self, payload: dict) -> dict:
         """前端提交的设置：白名单合并，避免误写任意字段。"""
@@ -37,12 +59,17 @@ class NotifyManager:
             for k in list(current[section].keys()):
                 if k == "version":
                     continue
-                if k in src:
-                    current[section][k] = src[k]
+                if k not in src:
+                    continue
+                value = src[k]
+                # 前端拿到的 token 是打码的：原样提交回来时保留已保存的真实 token。
+                if section == "magicpush" and k == "token" and is_masked(value):
+                    continue
+                current[section][k] = value
         # advance_days 规整：去重、只保留 0~365、排序
         adv = current["anniversary"].get("advance_days")
         if isinstance(adv, list):
-            clean = sorted({int(x) for x in adv if str(x).lstrip('-').isdigit() and 0 <= int(x) <= 365})
+            clean = sorted({int(x) for x in adv if str(x).lstrip("-").isdigit() and 0 <= int(x) <= 365})
             current["anniversary"]["advance_days"] = clean
         await self.store.async_save(current)
         return current
@@ -76,12 +103,10 @@ class NotifyManager:
             return False
         url = str(cfg["url"]).rstrip("/") + "/api/push"
         payload = {"title": title, "content": content, "type": "text"}
-        headers = {"Authorization": "Bearer " + str(cfg["token"]),
-                   "Content-Type": "application/json"}
+        headers = {"Authorization": "Bearer " + str(cfg["token"]), "Content-Type": "application/json"}
         try:
             session = async_get_clientsession(self.hass)
-            async with session.post(url, json=payload, headers=headers,
-                                    timeout=10) as resp:
+            async with session.post(url, json=payload, headers=headers, timeout=10) as resp:
                 if resp.status == 200:
                     return True
                 text = await resp.text()
@@ -95,14 +120,22 @@ class NotifyManager:
         """用临时传入的配置发测试消息，返回可展示给用户的结果。"""
         if not url or not token:
             return {"ok": False, "error": "请先填服务地址和接口 Token"}
+        if is_masked(token):
+            # 页面里显示的是打码 token：测试时改用已保存的真实 token。
+            settings = await self.store.async_load()
+            token = (settings.get("magicpush") or {}).get("token") or ""
+            if not token:
+                return {"ok": False, "error": "尚未保存过接口 Token，请先填写完整 Token"}
         endpoint = url.rstrip("/") + "/api/push"
-        payload = {"title": "workday_maintenance 测试", "content": "如果你收到这条消息，说明魔法推送配置正确。",
-                   "type": "text"}
+        payload = {
+            "title": "workday_maintenance 测试",
+            "content": "如果你收到这条消息，说明魔法推送配置正确。",
+            "type": "text",
+        }
         headers = {"Authorization": "Bearer " + token, "Content-Type": "application/json"}
         try:
             session = async_get_clientsession(self.hass)
-            async with session.post(endpoint, json=payload, headers=headers,
-                                    timeout=10) as resp:
+            async with session.post(endpoint, json=payload, headers=headers, timeout=10) as resp:
                 text = await resp.text()
                 if resp.status == 200:
                     return {"ok": True, "detail": f"推送成功（HTTP {resp.status}）"}
@@ -142,7 +175,7 @@ class NotifyManager:
             if not await self._should_send(key, today):
                 continue
             title = "纪念日提醒"
-            content = f"{a.get('name','')} · {days} 天后（{day.isoformat()}）"
+            content = f"{a.get('name', '')} · {days} 天后（{day.isoformat()}）"
             if await self._push(title, content):
                 await self._mark_sent(key, today)
                 sent += 1

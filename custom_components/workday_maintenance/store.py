@@ -1,13 +1,27 @@
-"""统一存储：一个 .storage 键承载工作日与维护台账的全部数据。"""
+"""统一存储：一个 .storage 键承载工作日与维护台账的全部数据。
+
+三个键各管一摊：
+- merged    ：业务数据（工作日 + 维护台账），进导出存档。
+- settings  ：提醒规则 / magicpush 配置 / 推送去重，**不进**存档（有意，别改）。
+- trash     ：回收站，删除项目或覆盖导入时自动留存，30 天后清理。
+"""
+
 from __future__ import annotations
 
 import json
+from pathlib import Path
 
 from homeassistant.core import HomeAssistant
 from homeassistant.helpers.storage import Store
 
 from .const import (
-    SETTINGS_KEY, SETTINGS_VERSION, STORAGE_KEY, STORAGE_VERSION,
+    BACKUP_KEEP,
+    SETTINGS_KEY,
+    SETTINGS_VERSION,
+    STORAGE_KEY,
+    STORAGE_VERSION,
+    TRASH_KEY,
+    TRASH_VERSION,
 )
 
 
@@ -42,9 +56,75 @@ def normalize(raw) -> dict:
     return data
 
 
+async def _migrate_merged(old_version: int, data: dict) -> dict:
+    """旧版本数据升级入口：目前只有 v1，先补齐缺省结构，后续加版本时在这里逐级升。"""
+    if old_version < STORAGE_VERSION:
+        data = normalize(data)
+    return data
+
+
+def build_archive(raw: dict, exported_at: str) -> dict:
+    """导出存档（纯函数）：工作日侧用户数据 + 维护项目，与 import_projects 对称。"""
+    wd_raw = raw.get("workday") or {}
+    clone = lambda o: json.loads(json.dumps(o, ensure_ascii=False))  # noqa: E731
+    return {
+        "format": "workday_maintenance",
+        "version": 2,
+        "exported_at": exported_at,
+        "_说明": {
+            "用途": "这是 workday_maintenance 的完整数据存档，可直接发回给 AI 编辑后重新导入。",
+            "导入": "维护台账 -> ⚙ 设置 -> 导入数据，整段粘贴；先「检查」看预览，再选合并或覆盖。",
+            "workday": "工作日侧用户数据：待办、纪念日、自定义班休、整年覆盖（导入时整体覆盖）。",
+            "maintenance.projects": "维护项目，每项含小项 items 与历史记录 history。",
+            "字段": {
+                "todos[].date": "YYYY-MM-DD",
+                "todos[].text": "待办内容",
+                "todos[].done": "是否完成",
+                "anniversaries[].date": "MM-DD 或 YYYY-MM-DD",
+                "anniversaries[].repeat": "none/week/month/quarter/year",
+                "custom_work / custom_rest": "手动标记上班/休息的日期数组 YYYY-MM-DD",
+                "year_override": "年份 -> 放假安排文本（每行 日期 名称，'班'字表示补班）",
+                "projects[].need_counter": "是否需要里程/次数计数",
+                "projects[].counter": "当前计数",
+                "items[].interval_days": "间隔天数（大于 0 的整数）",
+                "items[].interval_counter": "间隔计数（里程，大于 0 的整数）",
+                "items[].last_date": "上次维护日期",
+                "items[].last_counter": "上次维护时的计数",
+                "history[].date": "维护日期 YYYY-MM-DD",
+                "history[].entries[]": "item_id + note，引用 items[].id",
+            },
+        },
+        "workday": {
+            "todos": clone(wd_raw.get("todos") or []),
+            "anniversaries": clone(wd_raw.get("anniversaries") or []),
+            "custom_work": clone(wd_raw.get("custom_work") or []),
+            "custom_rest": clone(wd_raw.get("custom_rest") or []),
+            "year_override": clone(wd_raw.get("year_override") or {}),
+        },
+        "maintenance": {"projects": clone((raw.get("maintenance") or {}).get("projects") or [])},
+    }
+
+
+def write_backup_file(data: dict, folder, today: str) -> str:
+    """把存档写到备份目录（纯函数，线程池里调用）。
+
+    文件名 workday_maintenance_YYYY-MM-DD.json；先写临时文件再原子替换，避免写一半留下坏存档；
+    只保留最近 BACKUP_KEEP 份。
+    """
+    folder = Path(folder)
+    folder.mkdir(parents=True, exist_ok=True)
+    target = folder / f"workday_maintenance_{today}.json"
+    tmp = target.with_suffix(".json.tmp")
+    tmp.write_text(json.dumps(data, ensure_ascii=False, indent=2), encoding="utf-8")
+    tmp.replace(target)
+    for old in sorted(folder.glob("workday_maintenance_*.json"))[:-BACKUP_KEEP]:
+        old.unlink(missing_ok=True)
+    return str(target)
+
+
 class MergedStore:
     def __init__(self, hass: HomeAssistant) -> None:
-        self._store = Store(hass, STORAGE_VERSION, STORAGE_KEY)
+        self._store = Store(hass, STORAGE_VERSION, STORAGE_KEY, async_migrate_func=_migrate_merged)
 
     async def async_load(self) -> dict:
         return normalize(await self._store.async_load())
@@ -58,8 +138,8 @@ class MergedStore:
 DEFAULT_SETTINGS = {
     "version": SETTINGS_VERSION,
     "magicpush": {
-        "url": "",          # 例：https://push.example.com
-        "token": "",        # 推送接口 token
+        "url": "",  # 例：https://push.example.com
+        "token": "",  # 推送接口 token
         "enabled": False,
     },
     "anniversary": {
@@ -69,10 +149,10 @@ DEFAULT_SETTINGS = {
     },
     "maintenance": {
         "enabled": False,
-        "weekday": 6,       # 0=周一 ... 6=周日
+        "weekday": 6,  # 0=周一 ... 6=周日
         "time": "09:00",
     },
-    "sent": {},             # 去重：key -> ISO 日期，推送后记录
+    "sent": {},  # 去重：key -> ISO 日期，推送后记录
 }
 
 
@@ -101,3 +181,23 @@ class SettingsStore:
 
     async def async_save(self, data: dict) -> None:
         await self._store.async_save(data)
+
+
+# ── 回收站（独立存储，不进导出存档）──────────────────────────────
+
+
+def normalize_trash(raw) -> dict:
+    if isinstance(raw, dict) and isinstance(raw.get("items"), list):
+        return {"version": TRASH_VERSION, "items": raw["items"]}
+    return {"version": TRASH_VERSION, "items": []}
+
+
+class TrashStore:
+    def __init__(self, hass: HomeAssistant) -> None:
+        self._store = Store(hass, TRASH_VERSION, TRASH_KEY)
+
+    async def async_load(self) -> list[dict]:
+        return normalize_trash(await self._store.async_load())["items"]
+
+    async def async_save(self, items: list[dict]) -> None:
+        await self._store.async_save({"version": TRASH_VERSION, "items": items})

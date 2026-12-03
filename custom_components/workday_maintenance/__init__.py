@@ -1,42 +1,34 @@
 """workday_maintenance：工作日 / 待办 / 维护台账合并集成，两个独立网页共用一份数据。"""
+
 from __future__ import annotations
 
-import datetime as dt
 import inspect
 import json
 import logging
 from pathlib import Path
 
 from aiohttp import web
-
 from homeassistant.components import frontend, websocket_api
 from homeassistant.config_entries import ConfigEntry
 from homeassistant.const import Platform
-from homeassistant.core import HomeAssistant, ServiceCall, SupportsResponse
+from homeassistant.core import HomeAssistant
 from homeassistant.exceptions import HomeAssistantError
 from homeassistant.helpers.event import async_track_time_change
 from homeassistant.helpers.http import HomeAssistantView
 from homeassistant.util import dt as dt_util
 
-from . import maintenance as mnt
-from . import workday as wd
 from .const import (
-    DOMAIN, EVENT_UPDATED, MODE_AUTO, MODE_REST, MODE_WORK,
-    PANEL_MAINTENANCE, PANEL_MAINTENANCE_PATH, PANEL_URL, PANEL_WORKDAY,
-    SCOPE_ALL, SCOPE_MAINTENANCE, SCOPE_WORKDAY, SERVICE_ADD_ITEM, SERVICE_ADD_PROJECT,
-    SERVICE_CLEAR_CUSTOM, SERVICE_DELETE_ITEM, SERVICE_DELETE_PROJECT,
-    SERVICE_DELETE_RECORD, SERVICE_EXPORT, SERVICE_EXPORT_ALL, SERVICE_GET_SNAPSHOT,
-    SERVICE_LIST_PROJECTS, SERVICE_LOG_SERVICE, SERVICE_REFRESH,
-    SERVICE_GET_SETTINGS, SERVICE_SET_SETTINGS,
-    SERVICE_SET_ANNIVERSARIES, SERVICE_SET_BASELINE, SERVICE_SET_COUNTER,
-    SERVICE_SET_CUSTOM, SERVICE_SET_DAY, SERVICE_SET_TODOS, SERVICE_SET_YEAR,
-    SERVICE_IMPORT_PROJECTS, SERVICE_SYNC_TODOS, SERVICE_UPDATE_ITEM, SERVICE_UPDATE_PROJECT,
-    SERVICE_UPDATE_RECORD, CONF_SYNC_DUE_TO_TODOS,
+    CONF_SYNC_DUE_TO_TODOS,
+    DOMAIN,
+    PANEL_MAINTENANCE,
+    PANEL_MAINTENANCE_PATH,
+    PANEL_URL,
+    PANEL_WORKDAY,
 )
 from .coordinator import MergedCoordinator
-from .services import async_register_services
 from .notify import NotifyManager
-from . import push_rule as _pr
+from .services import async_register_services
+
 
 _LOGGER = logging.getLogger(__name__)
 
@@ -53,18 +45,22 @@ def _frontend_version() -> str:
 PLATFORMS = [Platform.SENSOR, Platform.CALENDAR]
 # demo-data.js 也在页面中被引用：本地预览时提供虚拟数据，HA 下脚本自检测失效。
 # 必须放进白名单，否则 HA 会返回 404 并在浏览器控制台报错。
-_FRONTEND_FILES = frozenset({
-    "workday.html", "maintenance.html", "shared.js", "shared.css", "demo-data.js",
-})
+_FRONTEND_FILES = frozenset(
+    {
+        "workday.html",
+        "maintenance.html",
+        "shared.js",
+        "shared.css",
+        "demo-data.js",
+    }
+)
 
 
 def _load_frontend_cache() -> dict:
     """在线程池执行：读 manifest 与前端文件，预生成注入版本号后的 HTML。"""
     base = Path(__file__).parent
     try:
-        version = json.loads(
-            (base / "manifest.json").read_text(encoding="utf-8")
-        ).get("version", "0")
+        version = json.loads((base / "manifest.json").read_text(encoding="utf-8")).get("version", "0")
     except Exception:  # noqa: BLE001
         version = "0"
     html, static = {}, {}
@@ -74,9 +70,8 @@ def _load_frontend_cache() -> dict:
             continue
         if filename.endswith(".html"):
             text = path.read_text(encoding="utf-8")
-            for asset in ("shared.css", "shared.js"):
-                text = text.replace('="' + asset + '"',
-                                    '="' + asset + '?v=' + version + '"')
+            for asset in ("shared.css", "shared.js", "demo-data.js"):
+                text = text.replace('="' + asset + '"', '="' + asset + "?v=" + version + '"')
             html[filename] = text
         else:
             static[filename] = path.read_bytes()
@@ -101,14 +96,17 @@ class FrontendFileView(HomeAssistantView):
         if filename not in _FRONTEND_FILES:
             raise web.HTTPNotFound()
         # 全部从启动阶段预热的缓存读取，事件循环内无同步文件 IO。
-        headers = {"Cache-Control": "no-cache"}
+        # 页面本身每次校验；带 ?v=版本号 的 css/js 可长期缓存（内容随版本号变化）。
+        headers = {"X-Frame-Options": "SAMEORIGIN"}
+        if filename.endswith(".html"):
+            headers["Cache-Control"] = "no-cache"
+        else:
+            headers["Cache-Control"] = "public, max-age=31536000, immutable"
         if filename.endswith(".html"):
             text = _FRONTEND_CACHE["html"].get(filename)
             if text is None:
                 raise web.HTTPNotFound()
-            return web.Response(
-                text=text, content_type="text/html", headers=headers
-            )
+            return web.Response(text=text, content_type="text/html", headers=headers)
         content = _FRONTEND_CACHE["static"].get(filename)
         if content is None:
             raise web.HTTPNotFound()
@@ -138,13 +136,17 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
 
     async def _midnight(_now) -> None:
         await coordinator.async_refresh()
+        if coordinator.auto_backup:
+            try:
+                target = await coordinator.async_write_backup()
+                _LOGGER.info("每日自动备份已写入 %s", target)
+            except Exception as err:  # noqa: BLE001
+                _LOGGER.warning("每日自动备份失败：%s", err)
         if bool(entry.options.get(CONF_SYNC_DUE_TO_TODOS, False)):
             await coordinator.async_sync_due_todos(True)
             await coordinator.async_refresh()
 
-    entry.async_on_unload(
-        async_track_time_change(hass, _midnight, hour=0, minute=0, second=30)
-    )
+    entry.async_on_unload(async_track_time_change(hass, _midnight, hour=0, minute=0, second=30))
 
     async def _check_reminders(_now) -> None:
         # 每分钟扫描。时间/星期判断已下放到各检查函数内部逐项做：
@@ -162,9 +164,7 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
             except Exception as err:  # noqa: BLE001
                 _LOGGER.warning("维护提醒失败：%s", err)
 
-    entry.async_on_unload(
-        async_track_time_change(hass, _check_reminders, second=0)
-    )
+    entry.async_on_unload(async_track_time_change(hass, _check_reminders, second=0))
     entry.async_on_unload(entry.add_update_listener(_options_updated))
     async_register_services(hass, coordinator, notifier)
     # WebSocket 命令按 handler 名做幂等注册；标志在卸载时清理，保证重新加载后可再次注册。

@@ -3,8 +3,8 @@ from __future__ import annotations
 
 import importlib.util
 import pathlib
-import sys
 import unittest
+
 
 ROOT = pathlib.Path(__file__).resolve().parent.parent
 PKG = ROOT / 'custom_components' / 'workday_maintenance'

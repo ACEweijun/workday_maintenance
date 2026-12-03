@@ -1,4 +1,5 @@
 """传感器：工作日统计 + 维护到期汇总 + 今日待办总数。"""
+
 from __future__ import annotations
 
 import datetime as dt
@@ -11,25 +12,41 @@ from homeassistant.helpers.entity_platform import AddEntitiesCallback
 from homeassistant.helpers.update_coordinator import CoordinatorEntity
 
 from .const import (
-    DOMAIN, ENTITY_DUE_MAINTENANCE, ENTITY_LEFT, ENTITY_LEFT_TOTAL,
-    ENTITY_NEXT_HOLIDAY, ENTITY_TODAY, ENTITY_TOMORROW,
-    ENTITY_PROGRESS, ENTITY_TODAY_DATE, ENTITY_TODAY_TASKS,
-    ENTITY_TODAY_WEEKDAY, ENTITY_TOTAL,
+    DOMAIN,
+    ENTITY_DUE_MAINTENANCE,
+    ENTITY_LEFT,
+    ENTITY_LEFT_TOTAL,
+    ENTITY_NEXT_HOLIDAY,
+    ENTITY_PROGRESS,
+    ENTITY_TODAY,
+    ENTITY_TODAY_DATE,
+    ENTITY_TODAY_TASKS,
+    ENTITY_TODAY_WEEKDAY,
+    ENTITY_TOMORROW,
+    ENTITY_TOTAL,
 )
 from .coordinator import MergedCoordinator
 
 
-async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry,
-                            async_add_entities: AddEntitiesCallback) -> None:
+async def async_setup_entry(
+    hass: HomeAssistant, entry: ConfigEntry, async_add_entities: AddEntitiesCallback
+) -> None:
     coordinator: MergedCoordinator = hass.data[DOMAIN][entry.entry_id]
-    async_add_entities([
-        WorkdayTodaySensor(coordinator, entry), WorkdayTomorrowSensor(coordinator, entry),
-        LeftSensor(coordinator, entry), TotalSensor(coordinator, entry),
-        LeftTotalSensor(coordinator, entry),
-        ProgressSensor(coordinator, entry), NextHolidaySensor(coordinator, entry),
-        DueMaintenanceSensor(coordinator, entry), TodayTasksSensor(coordinator, entry),
-        TodayDateSensor(coordinator, entry), TodayWeekdaySensor(coordinator, entry),
-    ])
+    async_add_entities(
+        [
+            WorkdayTodaySensor(coordinator, entry),
+            WorkdayTomorrowSensor(coordinator, entry),
+            LeftSensor(coordinator, entry),
+            TotalSensor(coordinator, entry),
+            LeftTotalSensor(coordinator, entry),
+            ProgressSensor(coordinator, entry),
+            NextHolidaySensor(coordinator, entry),
+            DueMaintenanceSensor(coordinator, entry),
+            TodayTasksSensor(coordinator, entry),
+            TodayDateSensor(coordinator, entry),
+            TodayWeekdaySensor(coordinator, entry),
+        ]
+    )
 
 
 class Base(CoordinatorEntity[MergedCoordinator], SensorEntity):
@@ -40,7 +57,9 @@ class Base(CoordinatorEntity[MergedCoordinator], SensorEntity):
         super().__init__(coordinator)
         self._attr_device_info = DeviceInfo(
             identifiers={(DOMAIN, entry.entry_id)},
-            name="workday_maintenance", manufacturer="自建", model="工作日 + 维护台账",
+            name="workday_maintenance",
+            manufacturer="自建",
+            model="工作日 + 维护台账",
         )
 
     @property
@@ -54,6 +73,7 @@ class Base(CoordinatorEntity[MergedCoordinator], SensorEntity):
 
 class _WorkdayBase(Base):
     """今天/明天是否工作日：输出"是"/"否"文本。"""
+
     _attr_icon = "mdi:briefcase-check"
 
     def _yes_no(self, key: str) -> str:
@@ -74,8 +94,7 @@ class WorkdayTodaySensor(_WorkdayBase):
 
     @property
     def extra_state_attributes(self):
-        return {"date": (self.coordinator.data or {}).get("today"),
-                "label": self.wd.get("today_label")}
+        return {"date": (self.coordinator.data or {}).get("today"), "label": self.wd.get("today_label")}
 
 
 class WorkdayTomorrowSensor(_WorkdayBase):
@@ -138,6 +157,7 @@ class TotalSensor(Base):
 
 class LeftTotalSensor(Base):
     """本月剩余/总数合并展示（如 "8/21"），与前端统计卡一致。"""
+
     _attr_name = "本月工作日剩余/总数"
     _attr_icon = "mdi:calendar-range"
 
@@ -184,8 +204,7 @@ class ProgressSensor(Base):
     @property
     def extra_state_attributes(self):
         stats = self.wd.get("stats") or {}
-        return {"passed": stats.get("passed"), "total": stats.get("total"),
-                "left": stats.get("left")}
+        return {"passed": stats.get("passed"), "total": stats.get("total"), "left": stats.get("left")}
 
 
 class NextHolidaySensor(Base):
@@ -206,8 +225,12 @@ class NextHolidaySensor(Base):
     @property
     def extra_state_attributes(self):
         h = self.wd.get("next_holiday") or {}
-        return {"name": h.get("name"), "start": h.get("start"),
-                "end": h.get("end"), "total_days": h.get("total_days")}
+        return {
+            "name": h.get("name"),
+            "start": h.get("start"),
+            "end": h.get("end"),
+            "total_days": h.get("total_days"),
+        }
 
 
 class DueMaintenanceSensor(Base):
@@ -230,8 +253,12 @@ class DueMaintenanceSensor(Base):
             "soon_total": self.mt.get("soon_total", 0),
             "due_items": self.mt.get("due_items") or [],
             "projects": [
-                {"slug": s.get("slug"), "name": s.get("name"),
-                 "due_count": s.get("due_count"), "soon_count": s.get("soon_count")}
+                {
+                    "slug": s.get("slug"),
+                    "name": s.get("name"),
+                    "due_count": s.get("due_count"),
+                    "soon_count": s.get("soon_count"),
+                }
                 for s in self.mt.get("summaries") or []
             ],
         }
@@ -254,15 +281,16 @@ class TodayTasksSensor(Base):
     @property
     def extra_state_attributes(self):
         today = (self.coordinator.data or {}).get("today")
-        todos = [t for t in self.wd.get("todos") or []
-                 if t.get("date") == today and not t.get("done")]
-        return {"open_todos": [t.get("text") for t in todos],
-                "due_maintenance": [d["name"] for d in self.mt.get("due_items") or []
-                                    if d["status"] == "due"]}
+        todos = [t for t in self.wd.get("todos") or [] if t.get("date") == today and not t.get("done")]
+        return {
+            "open_todos": [t.get("text") for t in todos],
+            "due_maintenance": [d["name"] for d in self.mt.get("due_items") or [] if d["status"] == "due"],
+        }
 
 
 class TodayDateSensor(Base):
     """今天的日期（YYYY-MM-DD 字符串，方便自动化与显示）。"""
+
     _attr_name = "今天日期"
     _attr_icon = "mdi:calendar-today"
 
@@ -278,12 +306,12 @@ class TodayDateSensor(Base):
 
 class TodayWeekdaySensor(Base):
     """今天星期几（中文），并附带数字/英文属性便于自动化。"""
+
     _attr_name = "今天星期几"
     _attr_icon = "mdi:calendar-week"
 
     _WEEKDAY_CN = ("星期一", "星期二", "星期三", "星期四", "星期五", "星期六", "星期日")
-    _WEEKDAY_EN = ("Monday", "Tuesday", "Wednesday", "Thursday",
-                   "Friday", "Saturday", "Sunday")
+    _WEEKDAY_EN = ("Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday", "Sunday")
 
     def __init__(self, coordinator, entry):
         super().__init__(coordinator, entry)
@@ -311,7 +339,9 @@ class TodayWeekdaySensor(Base):
         d = self._date()
         if not d:
             return {}
-        return {"weekday_num": d.isoweekday(),  # 1=周一 ... 7=周日
-                "weekday_en": self._WEEKDAY_EN[d.weekday()],
-                "date": d.isoformat(),
-                "is_weekend": d.weekday() >= 5}
+        return {
+            "weekday_num": d.isoweekday(),  # 1=周一 ... 7=周日
+            "weekday_en": self._WEEKDAY_EN[d.weekday()],
+            "date": d.isoformat(),
+            "is_weekend": d.weekday() >= 5,
+        }

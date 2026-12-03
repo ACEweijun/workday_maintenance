@@ -1,0 +1,14 @@
+# 代码检查：CI 与本地都用这一份配置（python -m ruff check custom_components tests）
+line-length = 110
+target-version = "py312"
+
+[lint]
+# E/W 基础风格，F 未使用变量/导入/重复定义，I 导入排序
+select = ["E", "F", "W", "I"]
+
+[lint.isort]
+lines-after-imports = 2
+
+[lint.per-file-ignores]
+# 测试文件里有大量"源码文本契约"长字符串，不限制行长
+"tests/*" = ["E501", "E402"]

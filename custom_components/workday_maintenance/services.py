@@ -2,6 +2,7 @@
 
 从 __init__.py 拆出，逻辑不变。__init__ 只负责 setup / 面板 / WebSocket / 调度。
 """
+
 from __future__ import annotations
 
 import datetime as dt
@@ -13,23 +14,52 @@ from homeassistant.exceptions import HomeAssistantError
 from homeassistant.util import dt as dt_util
 
 from . import maintenance as mnt
-from . import workday as wd
 from . import push_rule as _pr
+from . import workday as wd
 from .const import (
-    DOMAIN, EVENT_UPDATED, MODE_AUTO, MODE_REST, MODE_WORK,
-    SCOPE_ALL, SCOPE_MAINTENANCE, SCOPE_WORKDAY,
-    SERVICE_ADD_ITEM, SERVICE_ADD_PROJECT, SERVICE_CLEAR_CUSTOM,
-    SERVICE_DELETE_ITEM, SERVICE_DELETE_PROJECT, SERVICE_DELETE_RECORD,
-    SERVICE_EXPORT, SERVICE_EXPORT_ALL, SERVICE_GET_SETTINGS, SERVICE_GET_SNAPSHOT,
+    DOMAIN,
+    EVENT_UPDATED,
+    MODE_AUTO,
+    MODE_REST,
+    MODE_WORK,
+    SCOPE_ALL,
+    SCOPE_MAINTENANCE,
+    SCOPE_WORKDAY,
+    SERVICE_ADD_ITEM,
+    SERVICE_ADD_PROJECT,
+    SERVICE_CLEAR_CUSTOM,
+    SERVICE_DELETE_ITEM,
+    SERVICE_DELETE_PROJECT,
+    SERVICE_DELETE_RECORD,
+    SERVICE_EXPORT,
+    SERVICE_EXPORT_ALL,
+    SERVICE_GET_SETTINGS,
+    SERVICE_GET_SNAPSHOT,
+    SERVICE_IMPORT_PROJECTS,
+    SERVICE_LIST_PROJECTS,
+    SERVICE_LIST_TRASH,
+    SERVICE_LOG_SERVICE,
+    SERVICE_REFRESH,
+    SERVICE_REPLACE_RECORD,
+    SERVICE_RESTORE_PROJECT,
+    SERVICE_SET_ANNIVERSARIES,
+    SERVICE_SET_BASELINE,
+    SERVICE_SET_COUNTER,
+    SERVICE_SET_CUSTOM,
+    SERVICE_SET_DAY,
+    SERVICE_SET_SETTINGS,
+    SERVICE_SET_TODOS,
+    SERVICE_SET_YEAR,
+    SERVICE_SYNC_TODOS,
     SERVICE_TEST_PUSH,
-    SERVICE_IMPORT_PROJECTS, SERVICE_LIST_PROJECTS, SERVICE_LOG_SERVICE,
-    SERVICE_REFRESH, SERVICE_SET_ANNIVERSARIES, SERVICE_SET_BASELINE,
-    SERVICE_SET_COUNTER, SERVICE_SET_CUSTOM, SERVICE_SET_DAY, SERVICE_SET_SETTINGS,
-    SERVICE_SET_TODOS, SERVICE_SET_YEAR, SERVICE_SYNC_TODOS,
-    SERVICE_UPDATE_ITEM, SERVICE_UPDATE_PROJECT, SERVICE_UPDATE_RECORD,
+    SERVICE_UPDATE_ITEM,
+    SERVICE_UPDATE_PROJECT,
+    SERVICE_UPDATE_RECORD,
 )
 from .coordinator import MergedCoordinator
 from .notify import NotifyManager
+from .store import build_archive
+
 
 _LOGGER = logging.getLogger(__name__)
 
@@ -55,12 +85,17 @@ def _item(project: dict, item_id: str) -> dict:
 def _iso(value) -> str:
     return wd.parse_date(value).isoformat()
 
-def async_register_services(hass: HomeAssistant, coordinator: MergedCoordinator,
-                             notifier: NotifyManager | None = None) -> None:
+
+def _plan_rows(projects: list[dict]) -> list[dict]:
+    return [{"slug": p["slug"], "name": p["name"], "items": len(p.get("items") or [])} for p in projects]
+
+
+def async_register_services(
+    hass: HomeAssistant, coordinator: MergedCoordinator, notifier: NotifyManager | None = None
+) -> None:
     def register(name, handler):
         if not hass.services.has_service(DOMAIN, name):
-            hass.services.async_register(DOMAIN, name, handler,
-                                         supports_response=SupportsResponse.OPTIONAL)
+            hass.services.async_register(DOMAIN, name, handler, supports_response=SupportsResponse.OPTIONAL)
 
     async def snapshot(_call: ServiceCall) -> dict:
         if not coordinator.data:
@@ -162,17 +197,30 @@ def async_register_services(hass: HomeAssistant, coordinator: MergedCoordinator,
             projects = raw["maintenance"]["projects"]
             if any(p.get("slug") == slug for p in projects):
                 raise HomeAssistantError(f"项目标识已存在：{slug}")
-            projects.append(mnt.make_project(
-                slug, name, kind, bool(call.data.get("need_counter")),
-                str(call.data.get("counter_unit") or ""),
-                str(call.data.get("counter_label") or ""),
-                call.data.get("counter"), _today()))
+            projects.append(
+                mnt.make_project(
+                    slug,
+                    name,
+                    kind,
+                    bool(call.data.get("need_counter")),
+                    str(call.data.get("counter_unit") or ""),
+                    str(call.data.get("counter_label") or ""),
+                    call.data.get("counter"),
+                    _today(),
+                )
+            )
 
         await coordinator.async_mutate(SCOPE_MAINTENANCE, mutate)
         return {"slug": slug, "name": name}
 
     async def import_projects(call: ServiceCall) -> dict:
-        """导入存档：v2 完整存档（workday+maintenance）或旧格式项目数组/单对象。"""
+        """导入存档（三步：解析校验 -> 预览 -> 落地）。
+
+        - json / projects：v2 完整存档、旧格式项目数组或单对象。
+        - dry_run=true：只返回预览不写盘。前端先调它展示"将新增/覆盖/跳过"。
+        - mode：merge（默认，同名跳过）/ replace（同名项目整体覆盖，旧项目进回收站）。
+        工作日侧数据（待办、纪念日、自定义班休、整年覆盖）两种模式都是整体覆盖。
+        """
         text = str(call.data.get("json") or "").strip()
         raw_projects = call.data.get("projects")
         archive = None  # v2 完整存档里的 workday 部分
@@ -183,111 +231,68 @@ def async_register_services(hass: HomeAssistant, coordinator: MergedCoordinator,
                 raise HomeAssistantError(f"json 不是合法 JSON：{err}") from err
             # v2 完整存档：顶层有 workday 或 maintenance 键
             if isinstance(parsed, dict) and ("workday" in parsed or "maintenance" in parsed):
-                archive = (parsed.get("workday") or {}) if isinstance(parsed.get("workday"), dict) else {}
-                raw_projects = ((parsed.get("maintenance") or {}).get("projects")
-                                if isinstance(parsed.get("maintenance"), dict) else None) or []
+                archive = parsed.get("workday") if isinstance(parsed.get("workday"), dict) else {}
+                archive = archive or {}
+                raw_projects = (
+                    (parsed.get("maintenance") or {}).get("projects")
+                    if isinstance(parsed.get("maintenance"), dict)
+                    else None
+                ) or []
             else:
                 raw_projects = parsed
         if isinstance(raw_projects, dict):
             raw_projects = [raw_projects]
         if not isinstance(raw_projects, list):
             raw_projects = []
-        added, errors = [], []
+        mode = str(call.data.get("mode") or "merge")
+        if mode not in ("merge", "replace"):
+            raise HomeAssistantError(f"不认识的导入模式：{mode}（应为 merge 或 replace）")
 
-        def _num(v):
-            if v in (None, ""):
-                return None
-            try:
-                return int(v)
-            except (TypeError, ValueError):
-                return None
+        # 1) 逐项目校验：任何字段不合法都整项目拒绝，原因放进 errors。
+        incoming, errors = [], []
+        for p in raw_projects:
+            proj, errs = mnt.build_import_project(p, _today())
+            label = str((p if isinstance(p, dict) else {}).get("name") or "?")
+            if proj is None:
+                errors.extend(f"{label}：{e}" for e in errs)
+            else:
+                incoming.append(proj)
 
-        def _item(idx, it):
-            it = it if isinstance(it, dict) else {}
-            # 全量备份带 id 时原样保留，保证 history.entries.item_id 引用不失效。
-            item_id = str(it.get("id")) if it.get("id") else mnt._uid("i", _today().isoformat(), str(idx))
-            return {
-                "id": item_id,
-                "name": str(it.get("name") or f"小项{idx + 1}"),
-                "interval_days": _num(it.get("interval_days")),
-                "interval_counter": _num(it.get("interval_counter")),
-                "last_date": str(it.get("last_date")) if it.get("last_date") else None,
-                "last_counter": _num(it.get("last_counter")),
-                "note": str(it.get("note") or ""),
-                # 方案甲：细项提醒规则随存档往返，缺省 inherit 不影响旧存档。
-                "push": _pr.normalize_push(it.get("push")),
-            }
+        # 2) 预览（dry_run 只到这里）
+        def build_plan(raw):
+            return mnt.plan_import(raw["maintenance"]["projects"], incoming, archive, mode)
 
+        if call.data.get("dry_run"):
+            # 预览只读：绝不走 async_mutate（它会写盘并广播事件）。
+            raw = await coordinator.store.async_load()
+            return {"dry_run": True, "errors": errors, "plan": build_plan(raw)}
+
+        # 3) 落地：被覆盖的旧项目进回收站
         def mutate(raw):
-            # v2 完整存档：先恢复工作日侧用户数据（覆盖式，存档即快照）。
             if archive is not None:
                 for key in ("custom_work", "custom_rest", "todos", "anniversaries"):
                     if isinstance(archive.get(key), list):
                         raw["workday"][key] = archive[key]
                 if isinstance(archive.get("year_override"), dict):
                     raw["workday"]["year_override"] = archive["year_override"]
-            projects = raw["maintenance"]["projects"]
-            for p in raw_projects:
-                p = p if isinstance(p, dict) else {}
-                name = str(p.get("name") or "").strip()
-                slug = str(p.get("slug") or mnt.slugify(name)).strip()
-                if not name or not slug:
-                    errors.append("项目缺少名称：" + json.dumps(p, ensure_ascii=False)[:80])
-                    continue
-                if any(x.get("slug") == slug for x in projects):
-                    errors.append("项目标识已存在：" + slug)
-                    continue
-                try:
-                    kind = str(p.get("type") or "custom")
-                    proj = mnt.make_project(
-                        slug, name, kind, bool(p.get("need_counter")),
-                        str(p.get("counter_unit") or ""),
-                        str(p.get("counter_label") or ""),
-                        p.get("counter"), _today())
-                    if isinstance(p.get("items"), list) and p["items"]:
-                        proj["items"] = [_item(i, it) for i, it in enumerate(p["items"])]
-                    # 全量备份带 history 时原样还原（保留 id/date/counter/entries）；
-                    # 旧格式没有 history 时，才按小项 last_date 生成流水。
-                    if isinstance(p.get("history"), list) and p["history"]:
-                        histories = []
-                        for hi, hr in enumerate(p["history"]):
-                            hr = hr if isinstance(hr, dict) else {}
-                            entries = []
-                            for e in (hr.get("entries") or []):
-                                if isinstance(e, dict):
-                                    entries.append({
-                                        "item_id": str(e.get("item_id") or ""),
-                                        "note": str(e.get("note") or ""),
-                                    })
-                            histories.append({
-                                "id": str(hr.get("id")) if hr.get("id") else mnt._uid("r", slug, str(hi)),
-                                "date": str(hr.get("date") or _today().isoformat()),
-                                "counter": _num(hr.get("counter")),
-                                "entries": entries,
-                            })
-                        histories.sort(key=lambda r: r.get("date") or "")
-                    else:
-                        histories = []
-                        for it in proj["items"]:
-                            if it.get("last_date"):
-                                histories.append({
-                                    "id": mnt._uid("r", slug, it["last_date"], it["id"]),
-                                    "date": it["last_date"],
-                                    "counter": it.get("last_counter"),
-                                    "entries": [{"item_id": it["id"], "note": it.get("note") or ""}],
-                                })
-                        histories.sort(key=lambda r: r["date"])
-                    proj["history"] = histories
-                    projects.append(proj)
-                    added.append({"slug": slug, "name": name, "items": len(proj["items"])})
-                except Exception as err:  # noqa: BLE001
-                    errors.append(f"{name or '?'}：{err}")
+            return mnt.apply_import(raw["maintenance"]["projects"], incoming, mode)
 
-        await coordinator.async_mutate(SCOPE_ALL, mutate)
-        result = {"added": added, "errors": errors}
-        if archive is not None:
-            result["workday_restored"] = True
-        return result
+        async def trash_replaced(replaced):
+            if not replaced:
+                return
+            items = await coordinator.trash.async_load()
+            now = _today().isoformat()
+            for old in replaced:
+                items = mnt.trash_add(items, old, now)
+            await coordinator.trash.async_save(items)
+
+        replaced = await coordinator.async_mutate(SCOPE_ALL, mutate, before_save=trash_replaced)
+        return {
+            "added": [r for r in _plan_rows(incoming) if r["slug"] not in {x.get("slug") for x in replaced}],
+            "replaced": [{"slug": x.get("slug"), "name": x.get("name")} for x in replaced],
+            "errors": errors,
+            "workday_restored": archive is not None,
+        }
 
     async def update_project(call: ServiceCall) -> dict:
         slug = str(call.data.get("slug") or "")
@@ -306,11 +311,44 @@ def async_register_services(hass: HomeAssistant, coordinator: MergedCoordinator,
 
         def mutate(raw):
             projects = raw["maintenance"]["projects"]
-            _project(raw, slug)
+            removed = _project(raw, slug)
             raw["maintenance"]["projects"] = [p for p in projects if p.get("slug") != slug]
+            return removed
+
+        async def to_trash(removed):
+            # 删除前先进回收站（保留 30 天），可在设置页「回收站」恢复。
+            items = await coordinator.trash.async_load()
+            items = mnt.trash_prune(items, _today())
+            await coordinator.trash.async_save(mnt.trash_add(items, removed, _today().isoformat()))
+
+        await coordinator.async_mutate(SCOPE_MAINTENANCE, mutate, before_save=to_trash)
+        return {"deleted": slug, "in_trash": True}
+
+    async def list_trash(_call: ServiceCall) -> dict:
+        items = mnt.trash_prune(await coordinator.trash.async_load(), _today())
+        return {"trash": mnt.trash_list(items)}
+
+    async def restore_project(call: ServiceCall) -> dict:
+        """从回收站恢复最近一次删除的项目；同名项目已存在时拒绝，避免覆盖。"""
+        slug = str(call.data.get("slug") or "")
+        await coordinator.async_restore_from_trash(slug)
+        return {"restored": slug}
+
+    async def replace_record(call: ServiceCall) -> dict:
+        """原子替换一条维护记录：一次调用改完日期、计数、勾选的小项与逐项备注。"""
+        slug = str(call.data.get("slug") or "")
+        record_id = str(call.data.get("record_id") or "")
+        entries = call.data.get("entries")
+        if not isinstance(entries, list):
+            raise HomeAssistantError("entries 必须是数组：[{item_id, note}]")
+
+        def mutate(raw):
+            mnt.replace_record_entry(
+                _project(raw, slug), record_id, call.data.get("date"), call.data.get("counter"), entries
+            )
 
         await coordinator.async_mutate(SCOPE_MAINTENANCE, mutate)
-        return {"deleted": slug}
+        return {"slug": slug, "record_id": record_id}
 
     async def list_projects(_call: ServiceCall) -> dict:
         return {"projects": (coordinator.data or {})["maintenance"]["summaries"]}
@@ -334,7 +372,8 @@ def async_register_services(hass: HomeAssistant, coordinator: MergedCoordinator,
                 "name": str(call.data.get("name") or "新小项"),
                 "interval_days": int(call.data.get("interval_days") or 180),
                 "interval_counter": call.data.get("interval_counter"),
-                "last_date": None, "last_counter": None,
+                "last_date": None,
+                "last_counter": None,
                 "note": str(call.data.get("note") or ""),
                 "push": _pr.normalize_push(call.data.get("push")),
                 "disabled": bool(call.data.get("disabled", False)),
@@ -397,8 +436,9 @@ def async_register_services(hass: HomeAssistant, coordinator: MergedCoordinator,
             notes = {i: call.data["note"] for i in item_ids}
 
         def mutate(raw):
-            return mnt.log_service(_project(raw, slug), list(item_ids), date,
-                                   call.data.get("counter"), notes, _today())
+            return mnt.log_service(
+                _project(raw, slug), list(item_ids), date, call.data.get("counter"), notes, _today()
+            )
 
         record_id = await coordinator.async_mutate(SCOPE_MAINTENANCE, mutate)
         return {"slug": slug, "record_id": record_id}
@@ -408,9 +448,13 @@ def async_register_services(hass: HomeAssistant, coordinator: MergedCoordinator,
 
         def mutate(raw):
             mnt.update_record_entry(
-                _project(raw, slug), str(call.data.get("record_id") or ""),
-                str(call.data.get("item_id") or ""), call.data.get("date"),
-                call.data.get("counter"), call.data.get("note"))
+                _project(raw, slug),
+                str(call.data.get("record_id") or ""),
+                str(call.data.get("item_id") or ""),
+                call.data.get("date"),
+                call.data.get("counter"),
+                call.data.get("note"),
+            )
 
         await coordinator.async_mutate(SCOPE_MAINTENANCE, mutate)
         return {"slug": slug}
@@ -420,8 +464,10 @@ def async_register_services(hass: HomeAssistant, coordinator: MergedCoordinator,
 
         def mutate(raw):
             mnt.delete_record_entry(
-                _project(raw, slug), str(call.data.get("record_id") or ""),
-                str(call.data.get("item_id") or ""))
+                _project(raw, slug),
+                str(call.data.get("record_id") or ""),
+                str(call.data.get("item_id") or ""),
+            )
 
         await coordinator.async_mutate(SCOPE_MAINTENANCE, mutate)
         return {"slug": slug}
@@ -435,39 +481,7 @@ def async_register_services(hass: HomeAssistant, coordinator: MergedCoordinator,
     async def export_all(call: ServiceCall) -> dict:
         """导出全部用户数据（工作日 + 维护台账）为规范化存档，与 import_projects 对称。"""
         raw = await coordinator.store.async_load()
-        wd_raw = raw.get("workday") or {}
-        projects = (raw.get("maintenance") or {}).get("projects") or []
-        # 深拷贝：嵌套结构浅拷贝会在并发写入时导出不一致快照。
-        clone = lambda o: json.loads(json.dumps(o, ensure_ascii=False))
-        data = {
-            "format": "workday_maintenance",
-            "version": 2,
-            "exported_at": _today().isoformat(),
-            "_说明": {
-                "用途": "这是 workday_maintenance 的完整数据存档，可直接发回给 AI 编辑后重新导入。",
-                "导入": "维护台账 -> 加号 -> 导入，整段粘贴即可恢复；同名项目会跳过，恢复前请先删除同名项目。",
-                "workday": "工作日侧用户数据：待办、纪念日、自定义班休、整年覆盖。",
-                "maintenance.projects": "维护项目，每项含小项 items 与历史记录 history。",
-                "字段": {
-                    "todos[].date": "YYYY-MM-DD", "todos[].text": "待办内容", "todos[].done": "是否完成",
-                    "anniversaries[].date": "MM-DD 或 YYYY-MM-DD", "anniversaries[].repeat": "none/week/month/quarter/year",
-                    "custom_work / custom_rest": "手动标记上班/休息的日期数组 YYYY-MM-DD",
-                    "year_override": "年份 -> 放假安排文本（每行 日期 名称，'班'字表示补班）",
-                    "projects[].need_counter": "是否需要里程/次数计数", "projects[].counter": "当前计数",
-                    "items[].interval_days": "间隔天数", "items[].interval_counter": "间隔计数（里程）",
-                    "items[].last_date": "上次维护日期", "items[].last_counter": "上次维护时的计数",
-                    "history[].entries[]": "item_id + note，引用 items[].id",
-                },
-            },
-            "workday": {
-                "todos": clone(wd_raw.get("todos") or []),
-                "anniversaries": clone(wd_raw.get("anniversaries") or []),
-                "custom_work": clone(wd_raw.get("custom_work") or []),
-                "custom_rest": clone(wd_raw.get("custom_rest") or []),
-                "year_override": clone(wd_raw.get("year_override") or {}),
-            },
-            "maintenance": {"projects": clone(projects)},
-        }
+        data = build_archive(raw, _today().isoformat())
         return {"json": json.dumps(data, ensure_ascii=False, indent=2)}
 
     async def get_settings(_call: ServiceCall) -> dict:
@@ -490,20 +504,35 @@ def async_register_services(hass: HomeAssistant, coordinator: MergedCoordinator,
         return {"added": added}
 
     handlers = (
-        (SERVICE_GET_SNAPSHOT, snapshot), (SERVICE_SET_DAY, set_day),
-        (SERVICE_SET_CUSTOM, set_custom), (SERVICE_CLEAR_CUSTOM, clear_custom),
-        (SERVICE_REFRESH, refresh), (SERVICE_SET_YEAR, set_year),
-        (SERVICE_SET_TODOS, set_todos), (SERVICE_SET_ANNIVERSARIES, set_anniversaries),
-        (SERVICE_ADD_PROJECT, add_project), (SERVICE_UPDATE_PROJECT, update_project),
+        (SERVICE_GET_SNAPSHOT, snapshot),
+        (SERVICE_SET_DAY, set_day),
+        (SERVICE_SET_CUSTOM, set_custom),
+        (SERVICE_CLEAR_CUSTOM, clear_custom),
+        (SERVICE_REFRESH, refresh),
+        (SERVICE_SET_YEAR, set_year),
+        (SERVICE_SET_TODOS, set_todos),
+        (SERVICE_SET_ANNIVERSARIES, set_anniversaries),
+        (SERVICE_ADD_PROJECT, add_project),
+        (SERVICE_UPDATE_PROJECT, update_project),
         (SERVICE_IMPORT_PROJECTS, import_projects),
-        (SERVICE_DELETE_PROJECT, delete_project), (SERVICE_LIST_PROJECTS, list_projects),
-        (SERVICE_SET_COUNTER, set_counter), (SERVICE_ADD_ITEM, add_item),
-        (SERVICE_UPDATE_ITEM, update_item), (SERVICE_DELETE_ITEM, delete_item),
-        (SERVICE_SET_BASELINE, set_baseline), (SERVICE_LOG_SERVICE, log_service),
-        (SERVICE_UPDATE_RECORD, update_record), (SERVICE_DELETE_RECORD, delete_record),
-        (SERVICE_EXPORT, export), (SERVICE_EXPORT_ALL, export_all),
+        (SERVICE_DELETE_PROJECT, delete_project),
+        (SERVICE_LIST_PROJECTS, list_projects),
+        (SERVICE_SET_COUNTER, set_counter),
+        (SERVICE_ADD_ITEM, add_item),
+        (SERVICE_UPDATE_ITEM, update_item),
+        (SERVICE_DELETE_ITEM, delete_item),
+        (SERVICE_SET_BASELINE, set_baseline),
+        (SERVICE_LOG_SERVICE, log_service),
+        (SERVICE_UPDATE_RECORD, update_record),
+        (SERVICE_DELETE_RECORD, delete_record),
+        (SERVICE_REPLACE_RECORD, replace_record),
+        (SERVICE_LIST_TRASH, list_trash),
+        (SERVICE_RESTORE_PROJECT, restore_project),
+        (SERVICE_EXPORT, export),
+        (SERVICE_EXPORT_ALL, export_all),
         (SERVICE_SYNC_TODOS, sync_todos),
-        (SERVICE_GET_SETTINGS, get_settings), (SERVICE_SET_SETTINGS, set_settings),
+        (SERVICE_GET_SETTINGS, get_settings),
+        (SERVICE_SET_SETTINGS, set_settings),
         (SERVICE_TEST_PUSH, test_push),
     )
     for name, handler in handlers:

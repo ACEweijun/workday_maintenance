@@ -1,5 +1,7 @@
 """workday_maintenance 合并版常量：工作日、待办、维护台账共用一个集成。"""
+
 from __future__ import annotations
+
 
 DOMAIN = "workday_maintenance"
 NAME = "workday_maintenance"
@@ -8,6 +10,10 @@ STORAGE_VERSION = 1
 # 设置独立存储：提醒规则 / magicpush 配置 / 推送去重，不进业务存档
 SETTINGS_KEY = "workday_maintenance.settings"
 SETTINGS_VERSION = 1
+# 回收站：删除项目 / 覆盖导入时自动留存，保留 TRASH_KEEP_DAYS 天
+TRASH_KEY = "workday_maintenance.trash"
+TRASH_VERSION = 1
+TRASH_KEEP_DAYS = 30
 # 新增服务名
 SERVICE_GET_SETTINGS = "get_settings"
 SERVICE_SET_SETTINGS = "set_settings"
@@ -30,7 +36,9 @@ HOLIDAY_FALLBACK_URLS = (
 )
 CONF_HOLIDAY_URL = "holiday_url"
 CONF_SYNC_DUE_TO_TODOS = "sync_due_to_todos"
-CONF_NOTIFY_SERVICE = "notify_service"
+CONF_AUTO_BACKUP = "auto_backup"
+BACKUP_DIR = "workday_maintenance_backup"
+BACKUP_KEEP = 7
 CONF_SOON_DAYS = "soon_days"
 DEFAULT_SOON_DAYS = 7
 KEEP_DAYS = 500
@@ -86,24 +94,60 @@ SERVICE_EXPORT = "export_markdown"
 SERVICE_EXPORT_ALL = "export_all"
 SERVICE_SYNC_TODOS = "sync_maintenance_todos"
 SERVICE_IMPORT_PROJECTS = "import_projects"
+SERVICE_REPLACE_RECORD = "replace_record"
+SERVICE_LIST_TRASH = "list_trash"
+SERVICE_RESTORE_PROJECT = "restore_project"
 
 PRESETS = {
-    "vehicle": ("车辆", True, "公里", "里程", [
-        ("机油 + 机油滤芯", 180, 10000), ("空调滤芯", 365, 20000),
-        ("空气滤芯", 365, 20000), ("轮胎换位", 365, 20000),
-        ("刹车油", 730, None), ("冷却液", 730, None),
-    ]),
-    "appliance": ("家电", False, "", "", [
-        ("清洗筒内 / 过滤器", 90, None), ("清理排水口 / 滤网", 90, None),
-        ("检查密封圈与水管", 180, None), ("机身内外擦拭", 30, None),
-    ]),
-    "furniture": ("家具", False, "", "", [
-        ("清洗坐垫与靠背", 180, None), ("检查气压杆升降", 365, None),
-        ("紧固螺丝与检查脚轮", 365, None), ("扶手与头枕除尘", 30, None),
-    ]),
-    "area": ("区域", False, "", "", [
-        ("刷洗马桶", 7, None), ("擦洗玻璃与镜面", 30, None),
-        ("清理地漏与下水口", 30, None), ("除霉与通风", 30, None),
-    ]),
+    "vehicle": (
+        "车辆",
+        True,
+        "公里",
+        "里程",
+        [
+            ("机油 + 机油滤芯", 180, 10000),
+            ("空调滤芯", 365, 20000),
+            ("空气滤芯", 365, 20000),
+            ("轮胎换位", 365, 20000),
+            ("刹车油", 730, None),
+            ("冷却液", 730, None),
+        ],
+    ),
+    "appliance": (
+        "家电",
+        False,
+        "",
+        "",
+        [
+            ("清洗筒内 / 过滤器", 90, None),
+            ("清理排水口 / 滤网", 90, None),
+            ("检查密封圈与水管", 180, None),
+            ("机身内外擦拭", 30, None),
+        ],
+    ),
+    "furniture": (
+        "家具",
+        False,
+        "",
+        "",
+        [
+            ("清洗坐垫与靠背", 180, None),
+            ("检查气压杆升降", 365, None),
+            ("紧固螺丝与检查脚轮", 365, None),
+            ("扶手与头枕除尘", 30, None),
+        ],
+    ),
+    "area": (
+        "区域",
+        False,
+        "",
+        "",
+        [
+            ("刷洗马桶", 7, None),
+            ("擦洗玻璃与镜面", 30, None),
+            ("清理地漏与下水口", 30, None),
+            ("除霉与通风", 30, None),
+        ],
+    ),
     "custom": ("自己建", False, "", "", [("例行检查", 180, None)]),
 }
