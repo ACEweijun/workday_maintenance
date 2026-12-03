@@ -45,14 +45,25 @@ window.MW = (function () {
     });
   }
   var NO_CONN = '未连接到 Home Assistant，请从侧边栏打开本页面';
-  function requireConn() {
-    var connP = parentHassConn();
-    if (!connP) return Promise.reject(new Error(NO_CONN));
-    return connP.then(function (c) {
-      if (!c) throw new Error(NO_CONN);
-      return c;
+  // 手机 App 里 HA 主页面建立连接比 iframe 慢：轮询等待，超时才判"未连接"。
+  var connWaitMs = 15000;
+  function setConnWait(ms) { connWaitMs = ms; }   // 测试用
+  function waitForConn() {
+    var deadline = Date.now() + connWaitMs;
+    return new Promise(function (resolve, reject) {
+      function attempt() {
+        var connP = parentHassConn();
+        if (!connP) return retry();
+        connP.then(function (c) { c ? resolve(c) : retry(); }).catch(retry);
+      }
+      function retry() {
+        if (Date.now() > deadline) { reject(new Error(NO_CONN)); return; }
+        setTimeout(attempt, 500);
+      }
+      attempt();
     });
   }
+  function requireConn() { return waitForConn(); }
   function unwrap(x) {
     if (x && typeof x === 'object' && !Array.isArray(x)) {
       if (x.service_response !== undefined) return x.service_response;
@@ -82,7 +93,7 @@ window.MW = (function () {
   function connect() {
     if (!isHA() || closed) return;
     if (connSubscribed) return;
-    requireConn().then(function (c) {
+    waitForConn().then(function (c) {
       if (closed || connSubscribed) return;
       connSubscribed = true;
       try {
@@ -320,6 +331,7 @@ window.MW = (function () {
     dayDiff: dayDiff, start: start, broadcast: broadcast, isHA: isHA,
     bindDateFields: bindDateFields, createLoader: createLoader, createArmDel: createArmDel,
     pushFormHtml: pushFormHtml, bindPushForm: bindPushForm,
-    fillPushForm: fillPushForm, readPushForm: readPushForm
+    fillPushForm: fillPushForm, readPushForm: readPushForm,
+    setConnWait: setConnWait
   };
 })();

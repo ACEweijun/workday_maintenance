@@ -52,7 +52,7 @@ class TestFrontendBehavior(unittest.TestCase):
             w.localStorage={getItem:()=>null};w.document=doc;w.addEventListener=()=>{};
             w.fetch=()=>Promise.reject(new Error('no fetch'));
             const sb={Promise,Date,Math,JSON,Number,String,Array,Object,
-                        setTimeout:(f)=>f(),clearTimeout:()=>{},console};
+                        setTimeout:()=>1,clearTimeout:()=>{},console};   // 测试默认不执行定时器，个别测试自己接管
             sb.window=w;sb.location=w.location;sb.localStorage=w.localStorage;sb.document=doc;
             vm.createContext(sb);vm.runInContext(shared,sb);if(__DEMO__)vm.runInContext(demo,sb);
         '''
@@ -108,6 +108,8 @@ class TestFrontendBehavior(unittest.TestCase):
         script = self._env_setup(demo=False) + """
             (async()=>{
               const M=w.MW;
+              M.setConnWait(30);   // 测试：轮询 30ms 后放弃
+              sb.setTimeout=setTimeout;   // 这个测试要真计时
               const msg=[];
               await M.call('get_settings',{},true).then(()=>msg.push('resolved'),e=>msg.push(e.message));
               await M.snapshot().then(()=>msg.push('resolved'),e=>msg.push(e.message));
@@ -512,6 +514,24 @@ class TestFrontendBehavior(unittest.TestCase):
         self.assertIn('workday_maintenance_backup', m)
         self.assertIn("pad(d.getHours()) + pad(d.getMinutes())", m)
 
+
+    def test_conn_wait_polls_until_parent_ready(self):
+        """手机 App 时序：父页面连接晚于 iframe 就绪时，读写要轮询等待而不是立即判死。"""
+        script = self._env_setup(demo=False) + """
+            (async()=>{
+              const M=w.MW;
+              M.setConnWait(5000);
+              sb.setTimeout=setTimeout;   // 这个测试要真计时
+              const mk=()=>({callWS:(m)=>Promise.resolve({service_response:{ok:true}})});
+              let conn=null;
+              w.parent={get hassConnection(){return conn;}};
+              setTimeout(()=>{conn=Promise.resolve({auth:{},conn:mk()});},120);
+              const t0=Date.now();
+              const r=await M.call('get_settings',{},true).then(x=>x.ok===true,()=>null);
+              console.log(r!==null && Date.now()-t0>=100 ? 'OK' : 'FAIL r='+JSON.stringify(r));
+            })();
+        """
+        self.assertIn('OK', self.run_node(script))
 
 if __name__ == '__main__':
     unittest.main()
