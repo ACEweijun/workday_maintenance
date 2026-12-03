@@ -10,6 +10,7 @@ import sys
 import types
 import unittest
 
+
 ROOT = pathlib.Path(__file__).resolve().parent.parent
 PKG = ROOT / 'custom_components' / 'workday_maintenance'
 
@@ -267,7 +268,7 @@ class TestRepo(unittest.TestCase):
         pairs = re.findall(r'^(ENTITY_[A-Z_]+)\s*=\s*"([^"]+)"', c, re.M)
         platforms = ''.join(
             (PKG / f).read_text(encoding='utf-8')
-            for f in ('sensor.py', 'binary_sensor.py', 'calendar.py')
+            for f in ('sensor.py', 'calendar.py')
         )
         for const_name, _eid in pairs:
             self.assertIn(const_name, platforms, f'{const_name} 未被任何平台使用')
@@ -279,7 +280,7 @@ class TestRepo(unittest.TestCase):
             self.assertIn('shared.css', html)
             self.assertIn('M.onUpdate', html)
         shared = (PKG / 'frontend' / 'shared.js').read_text(encoding='utf-8')
-        self.assertIn('subscribe_events', shared)
+        self.assertIn('subscribeEvents(', shared)
         self.assertIn('workday_maintenance_updated', shared)
 
     def test_no_inline_page_links(self):
@@ -357,9 +358,7 @@ class TestRepo(unittest.TestCase):
 
     def test_layout_css_fixes(self):
         css = (PKG / 'frontend' / 'shared.css').read_text(encoding='utf-8')
-        self.assertIn('.mt-layout{display:flex;flex-direction:row;', css)
-        self.assertIn('#overview{grid-template-columns:repeat(2,', css)
-        self.assertNotIn('#overview{grid-template-columns:repeat(4,', css)
+        self.assertIn('.mt-layout{display:flex;flex-direction:column;', css)
 
     def test_stats_follow_month_and_jump_today(self):
         html = (PKG / 'frontend' / 'workday.html').read_text(encoding='utf-8')
@@ -544,7 +543,7 @@ class TestRepo(unittest.TestCase):
                      '整次维护的流水，只读', 'data-renotedel=', 'data-history='):
             self.assertNotIn(gone, m)
         css = (PKG / 'frontend' / 'shared.css').read_text(encoding='utf-8')
-        self.assertIn('.proj-title:hover', css)
+        self.assertIn('.item-title:hover', css)
         self.assertIn('.rec-row:hover', css)
         self.assertIn('.rec-ent', css)
 
@@ -562,7 +561,7 @@ class TestRepo(unittest.TestCase):
         self.assertLess(m.index('class="mt-side"'), m.index('class="mt-main"'))
         self.assertIn('data-tab=', m)
         css = (PKG / 'frontend' / 'shared.css').read_text(encoding='utf-8')
-        for token in ('.mt-layout{flex-direction:column}',
+        for token in ('.mt-layout{display:flex;flex-direction:column;',
                       '.mt-side{width:100%;flex:none;flex-direction:row',
                       '.mt-side .tab.on{',
                       '.mt-side .tab{min-width:84px}'):
@@ -637,15 +636,19 @@ class TestRepo(unittest.TestCase):
     def test_import_projects_interface(self):
         init = (PKG / 'services.py').read_text(encoding='utf-8')
         self.assertIn('async def import_projects', init)
-        self.assertIn('proj["history"] = histories', init)
-        self.assertIn('isinstance(p.get("history"), list)', init)  # 全量 history 原样还原
-        self.assertIn('it.get("id")', init)  # item id 原样保留
+        self.assertIn('mnt.build_import_project(p, _today())', init)   # 解析校验在纯函数层
+        self.assertIn('if call.data.get("dry_run"):', init)           # 预览不写盘
         self.assertIn('if isinstance(raw_projects, dict):', init)
         self.assertIn('(SERVICE_IMPORT_PROJECTS, import_projects)', init)
         sv = (PKG / 'services.yaml').read_text(encoding='utf-8')
         self.assertIn('import_projects:', sv)
+        self.assertIn('dry_run:', sv)
         m = (PKG / 'frontend' / 'maintenance.html').read_text(encoding='utf-8')
-        self.assertIn("M.call('import_projects', { json: text }, true)", m)
+        # 第一次点击只检查（dry_run），确认后才真正导入
+        self.assertIn("M.call('import_projects', { json: text, mode: mode, dry_run: true }, true)", m)
+        self.assertIn("M.call('import_projects', { json: text, mode: mode }, true)", m)
+        # 导入框不再预填示例 JSON，避免误点直接写盘
+        self.assertNotRegex(m, r'id="importText"[^>]*>\s*\{')
         self.assertIn('id="importMask"', m)
         self.assertIn('id="importText"', m)
         self.assertIn('id="projPlus"', m)
@@ -729,11 +732,11 @@ class TestRepo(unittest.TestCase):
                       'item-meta-toggle', 'dueText(st, p)', '暂无维护记录',
                       'openRecForm(recordId, focusItem)', 'id="recFocus"',
                       '编辑这条维护记录', '移除这条记录', 'renderRecEntries(p, rec, focusItem)',
-                      'if (!focus || e.item_id === focus)'):
+                      '!(focus && e.item_id === focus)'):
             self.assertIn(token, m)
         css = (PKG / 'frontend' / 'shared.css').read_text(encoding='utf-8')
         self.assertIn('.item-records{', css)
-        self.assertIn('.item-note{', css)
+        self.assertIn('.item-title{', css)
         self.assertNotIn('维护记录 (', m)
 
     def test_cell_tooltip_multiline(self):
@@ -754,7 +757,7 @@ class TestRepo(unittest.TestCase):
         self.assertIn('workday_maintenance/snapshot', init)
         shared = (PKG / 'frontend' / 'shared.js').read_text(encoding='utf-8')
         self.assertIn("type: 'workday_maintenance/snapshot'", shared)
-        self.assertIn('snapshotViaWS', shared)
+        self.assertIn("type: 'workday_maintenance/snapshot'", shared)
         manifest = json.loads((PKG / 'manifest.json').read_text(encoding='utf-8'))
         self.assertIn('websocket_api', manifest['dependencies'])
 
@@ -825,13 +828,11 @@ class TestNewDaySensors(unittest.TestCase):
 
     def test_redundant_rest_sensor_removed(self):
         """'今天是否休息日'冗余实体已删除；today/tomorrow 已迁到 sensor 平台。"""
-        b = (PKG / 'binary_sensor.py').read_text(encoding='utf-8')
         c = (PKG / 'const.py').read_text(encoding='utf-8')
-        self.assertNotIn('TodayRestSensor', b)
-        self.assertNotIn('ENTITY_TODAY_REST', b)
+        self.assertFalse((PKG / 'binary_sensor.py').exists(),
+                         'binary_sensor.py 占位文件应已删除（旧实体由 HA 自动清理）')
         self.assertNotIn('ENTITY_TODAY_REST', c)
-        self.assertNotIn('今天是否休息日', b)
-        self.assertIn('已迁移', b)  # binary_sensor.py 现在是占位说明
+        self.assertNotIn('binary_sensor', c)
 
     def test_workday_yes_no_sensor(self):
         """today/tomorrow 改为文本传感器，输出"是"/"否"，平台改 sensor。"""

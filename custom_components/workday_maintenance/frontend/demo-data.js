@@ -128,11 +128,26 @@
 
   // ---------- 提醒设置（本地预览内存态）----------
   var DEMO_SETTINGS = {
+    version: 1,
     magicpush: { url: '', token: '', enabled: false },
     anniversary: { enabled: false, advance_days: [7,3,1], time: '08:00' },
     maintenance: { enabled: false, weekday: 6, time: '09:00' },
     sent: {}
   };
+  // 与后端一致：给页面的设置里 token 打码、不带去重表
+  function maskToken(t) { t = String(t || ''); return t ? (t.length > 4 ? '****' + t.slice(-4) : '****') : ''; }
+  function publicSettings() {
+    var out = JSON.parse(JSON.stringify(DEMO_SETTINGS));
+    delete out.sent;
+    out.magicpush.token = maskToken(out.magicpush.token);
+    return out;
+  }
+  var DEMO_TRASH = [];
+  // 与后端 trash_add 一致：同 slug 只留最新一份
+  function trashPush(entry) {
+    DEMO_TRASH = DEMO_TRASH.filter(function (t) { return t.slug !== entry.slug; });
+    DEMO_TRASH.push(entry);
+  }
 
   // ---------- 完整快照 ----------
   var SNAP = {
@@ -189,14 +204,30 @@
     var result = null;
     var w = SNAP.workday, m = SNAP.maintenance, p, it;
     switch (service) {
-      case 'get_settings': result = JSON.parse(JSON.stringify(DEMO_SETTINGS)); break;
+      case 'get_settings': result = publicSettings(); break;
       case 'test_push': result = { ok: true, detail: '本地预览：测试推送成功（模拟）' }; break;
       case 'set_settings':
         ['magicpush','anniversary','maintenance'].forEach(function (sec) {
           if (data[sec] && typeof data[sec] === 'object')
-            Object.assign(DEMO_SETTINGS[sec], data[sec]);
+            Object.keys(data[sec]).forEach(function (k) {
+              // 页面回传的打码 token 不覆盖已保存的真实 token
+              if (sec === 'magicpush' && k === 'token' && String(data[sec][k]).indexOf('****') === 0) return;
+              DEMO_SETTINGS[sec][k] = data[sec][k];
+            });
         });
-        result = JSON.parse(JSON.stringify(DEMO_SETTINGS)); break;
+        result = publicSettings(); break;
+      case 'list_trash': result = { trash: DEMO_TRASH.map(function (t) {
+        return { slug: t.slug, name: t.name, deleted_at: t.deleted_at,
+                 items: (t.project.items || []).length, history: (t.project.history || []).length };
+      }) }; break;
+      case 'restore_project': {
+        var ri = DEMO_TRASH.map(function (t) { return t.slug; }).indexOf(data.slug);
+        if (ri < 0) throw new Error('回收站里没有这个项目：' + data.slug);
+        if (m.projects.some(function (x) { return x.slug === data.slug; }))
+          throw new Error('已存在同名项目：' + data.slug);
+        m.projects.push(DEMO_TRASH[ri].project); DEMO_TRASH.splice(ri, 1);
+        result = { restored: data.slug }; break;
+      }
       case 'set_todos': w.todos = clone(data.todos || []); break;
       case 'set_anniversaries': w.anniversaries = clone(data.anniversaries || []); w.next_event = null; break;
       case 'set_day':
@@ -228,8 +259,34 @@
           if (data.counter_label != null) p.counter_label = data.counter_label;
         }
         break;
-      case 'delete_project':
+      case 'delete_project': {
+        var gone = m.projects.filter(function (x) { return x.slug === data.slug; })[0];
+        if (gone) trashPush({ slug: gone.slug, name: gone.name, deleted_at: TODAY, project: gone });
         m.projects = m.projects.filter(function (x) { return x.slug !== data.slug; }); break;
+      }
+      case 'replace_record': {
+        // 与后端一致：整条替换；entries 为空即删除整条记录
+        p = findProject(data.slug);
+        var rr = p ? (p.history || []).filter(function (r) { return r.id === data.record_id; })[0] : null;
+        if (!rr) throw new Error('找不到这条记录');
+        var ents = (data.entries || []).map(function (e) { return { item_id: e.item_id, note: e.note || '' }; });
+        var known = (p ? p.items : []).map(function (i) { return i.id; });
+        if (ents.some(function (e) { return known.indexOf(e.item_id) < 0; })) throw new Error('小项不存在');
+        if (!ents.length) p.history = p.history.filter(function (r) { return r.id !== data.record_id; });
+        else {
+          if (data.date) rr.date = data.date;
+          if (data.counter !== null && data.counter !== '' && data.counter != null) rr.counter = Number(data.counter);
+          rr.entries = ents;
+        }
+        if (p) (p.items || []).forEach(function (itm) {
+          var recs2 = p.history.filter(function (r) {
+            return (r.entries || []).some(function (e) { return e.item_id === itm.id; });
+          }).sort(function (a, b) { return b.date.localeCompare(a.date); });
+          itm.last_date = recs2.length ? recs2[0].date : null;
+          itm.last_counter = recs2.length ? recs2[0].counter : null;
+        });
+        result = { slug: data.slug, record_id: data.record_id }; break;
+      }
       case 'set_counter':
         p = findProject(data.slug); if (p) p.counter = (data.value === '' || data.value == null) ? null : Number(data.value); break;
       case 'add_item':
@@ -341,7 +398,23 @@
           list = (list.maintenance && list.maintenance.projects) || [];
         } else if (list && !Array.isArray(list) && Array.isArray(list.projects)) list = list.projects;
         if (!Array.isArray(list)) list = [];
-        var imp = { added: [], errors: [] };
+        if (list && !Array.isArray(list) && typeof list === 'object') list = [list];
+        var mode = data.mode || 'merge';
+        var imp = { added: [], replaced: [], errors: [] };
+        if (data.dry_run) {
+          // 只预览：与后端 plan_import 同口径
+          var plan = { mode: mode, add: [], replace: [], skip: [], workday_overwrite: !!wdArchive };
+          list.forEach(function (pr) {
+            pr = pr || {};
+            var pslug = pr.slug || slugifyDemo(String(pr.name || '').trim());
+            var row = { slug: pslug, name: pr.name || '', items: (pr.items || []).length };
+            var exists = m.projects.some(function (x) { return x.slug === pslug; });
+            if (!exists) plan.add.push(row);
+            else (mode === 'replace' ? plan.replace : plan.skip).push(row);
+          });
+          result = { dry_run: true, errors: [], plan: plan };
+          break;
+        }
         if (wdArchive) {
           ['custom_work','custom_rest','todos','anniversaries'].forEach(function (k) {
             if (Array.isArray(wdArchive[k])) SNAP.workday[k] = JSON.parse(JSON.stringify(wdArchive[k]));
@@ -355,7 +428,16 @@
           var pname = String(pr.name || '').trim();
           if (!pname) { imp.errors.push('项目缺少名称'); return; }
           var pslug = pr.slug || slugifyDemo(pname);
-          if (m.projects.some(function (x) { return x.slug === pslug; })) { imp.errors.push('项目标识已存在：' + pslug); return; }
+          var at = m.projects.map(function (x) { return x.slug; }).indexOf(pslug);
+          if (at >= 0 && mode !== 'replace') { imp.errors.push('项目标识已存在：' + pslug); return; }
+          // 字段校验（与后端 build_import_project 同口径）：不合法整项目拒绝
+          var bad = (pr.items || []).some(function (it) {
+            it = it || {};
+            var d = it.interval_days, c = it.interval_counter;
+            return (it.interval_days != null && it.interval_days !== '' && !(Number(d) >= 1)) ||
+                   (it.interval_counter != null && it.interval_counter !== '' && !(Number(c) >= 1));
+          });
+          if (bad) { imp.errors.push(pname + '：interval_days / interval_counter 必须是不小于 1 的整数'); return; }
           var newItems = (pr.items || []).map(function (it, idx) {
             it = it || {};
             return { id: it.id || ('i' + idx + Date.now().toString(36)), name: it.name || ('小项' + (idx + 1)),
@@ -385,14 +467,22 @@
             });
             newHist.sort(function (a, b) { return a.date.localeCompare(b.date); });
           }
-          m.projects.push({
+          var built = {
             slug: pslug, name: pname, type: pr.type || 'custom',
             need_counter: !!pr.need_counter,
             counter_unit: pr.counter_unit || '', counter_label: pr.counter_label || '',
             counter: (pr.counter === '' || pr.counter == null) ? null : Number(pr.counter),
             items: newItems, history: newHist
-          });
-          imp.added.push({ slug: pslug, name: pname, items: (pr.items || []).length });
+          };
+          if (at >= 0) {
+            var oldP = m.projects[at];
+            trashPush({ slug: oldP.slug, name: oldP.name, deleted_at: TODAY, project: oldP });
+            m.projects[at] = built;
+            imp.replaced.push({ slug: pslug, name: pname });
+          } else {
+            m.projects.push(built);
+            imp.added.push({ slug: pslug, name: pname, items: (pr.items || []).length });
+          }
         });
         result = imp;
         break;
@@ -452,7 +542,9 @@
   MW.isHA = function () { return true; };
   MW.snapshot = function () { return Promise.resolve(clone(SNAP)); };
   MW.call = function (service, data) {
-    var out = applyWrite(service, data || {});
+    var out;
+    try { out = applyWrite(service, data || {}); }
+    catch (e) { return Promise.reject(e); }   // 与后端一致：业务错误走 rejected promise
     MW.broadcast(scopeOf(service));
     return Promise.resolve({ service_response: out || { ok: true } });
   };

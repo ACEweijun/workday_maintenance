@@ -7,7 +7,7 @@
 <link rel="stylesheet" href="shared.css">
 </head>
 <body>
-<div id="msg" class="msg" hidden></div>
+<div id="msg" class="msg" role="status" aria-live="polite" hidden></div>
 <div id="cellTip" class="cell-tip" hidden></div>
 <div id="cellMenu" class="menu" hidden></div>
 <main>
@@ -229,7 +229,7 @@
     var third = ev
       ? '<div class="num orange">' + (ev.days === 0 ? '今天' : ev.days + ' 天') + '</div>' +
         '<div class="lbl ellip" title="' + M.esc(ev.name + ' · ' + ev.date) + '">距离 - ' + M.esc(ev.name) + '</div>'
-      : '<div class="num red">' + S.maintenance.due_total + ' 项</div><div class="lbl">维护已到期</div>';
+      : '<div class="num">—</div><div class="lbl">暂无节假日或纪念日</div>';
     $('stats').innerHTML =
       '<div class="stat"><div class="num blue">' + ms.left + '/' + ms.total + '</div>' +
         '<div class="lbl">进度</div></div>' +

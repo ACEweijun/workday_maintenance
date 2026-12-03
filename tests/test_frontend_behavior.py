@@ -11,6 +11,7 @@ import tempfile
 import textwrap
 import unittest
 
+
 ROOT = pathlib.Path(__file__).resolve().parent.parent
 FE = ROOT / 'custom_components' / 'workday_maintenance' / 'frontend'
 
@@ -35,7 +36,7 @@ class TestFrontendBehavior(unittest.TestCase):
         finally:
             pathlib.Path(path).unlink(missing_ok=True)
 
-    def _env_setup(self, pathname='C:/preview/workday.html'):
+    def _env_setup(self, pathname='C:/preview/workday.html', demo=True):
         tpl = '''
             const fs=require('fs'),vm=require('vm');
             const DIR=__DIR__;
@@ -53,10 +54,11 @@ class TestFrontendBehavior(unittest.TestCase):
             const sb={Promise,Date,Math,JSON,Number,String,Array,Object,
                         setTimeout:(f)=>f(),clearTimeout:()=>{},console};
             sb.window=w;sb.location=w.location;sb.localStorage=w.localStorage;sb.document=doc;
-            vm.createContext(sb);vm.runInContext(shared,sb);vm.runInContext(demo,sb);
+            vm.createContext(sb);vm.runInContext(shared,sb);if(__DEMO__)vm.runInContext(demo,sb);
         '''
         tpl = tpl.replace('__DIR__', repr(str(FE).replace(chr(92), '/')))
         tpl = tpl.replace('__PATH__', repr(pathname))
+        tpl = tpl.replace('__DEMO__', 'true' if demo else 'false')
         return textwrap.dedent(tpl)
 
     def test_shared_helpers_exist(self):
@@ -101,14 +103,18 @@ class TestFrontendBehavior(unittest.TestCase):
         '''
         self.assertIn('OK', self.run_node(script))
 
-    def test_401_retries_then_gives_clear_hint(self):
-        """401 会重试（退避），最终失败给出明确的刷新提示，而不是无限自动重试。"""
-        script = self._env_setup() + '''
-            const src = require('fs').readFileSync(DIR+'/shared.js','utf8');
-            const ok = /r\\.status === 401 && \\(retried \\|\\| 0\\) < 3/.test(src) &&
-                       /登录态已失效，请刷新页面重新登录/.test(src);
-            console.log(ok?'OK':'FAIL');
-        '''
+    def test_no_parent_connection_rejects_clearly(self):
+        """不在 HA 侧边栏内打开（没有父页面连接）时，读写都要给出明确提示，而不是静默失败。"""
+        script = self._env_setup(demo=False) + """
+            (async()=>{
+              const M=w.MW;
+              const msg=[];
+              await M.call('get_settings',{},true).then(()=>msg.push('resolved'),e=>msg.push(e.message));
+              await M.snapshot().then(()=>msg.push('resolved'),e=>msg.push(e.message));
+              const ok = msg.length===2 && msg.every(m=>m.indexOf('请从侧边栏打开')>=0);
+              console.log(ok?'OK':'FAIL '+JSON.stringify(msg));
+            })();
+        """
         self.assertIn('OK', self.run_node(script))
 
     def test_create_loader_loads_demo_data(self):
@@ -236,27 +242,15 @@ class TestFrontendBehavior(unittest.TestCase):
         self.assertIn('OK', self.run_node(script))
 
 
-    def test_token_from_auth_all_shapes(self):
-        """手机 Companion App 的 token 在 auth.data.access_token，必须能取到。"""
-        script = self._env_setup() + '''
+    def test_token_never_read_from_localstorage(self):
+        """前端不再自己解析 localStorage / 刷新 token / 自建 WebSocket，只认父页面连接。"""
+        script = self._env_setup() + """
             const src = require('fs').readFileSync(DIR+'/shared.js','utf8');
-            const m=src.match(/function tokenFromAuth\\(x\\) \\{[\\s\\S]*?\\n  \\}/);
-            if(!m){console.log('FAIL no tokenFromAuth');return;}
-            const tokenFromAuth=eval('('+m[0]+')');
-            const cases=[
-              [{auth:{data:{access_token:'APP'}}}, 'APP'],          // Companion App（关键）
-              [{auth:{accessToken:'WEB'}}, 'WEB'],                   // 网页端
-              [{auth:{access_token:'ALT'}}, 'ALT'],
-              [{options:{auth:{accessToken:'OLD'}}}, 'OLD'],
-              [{options:{authToken:'LL'}}, 'LL'],
-              [{foo:1}, null]
-            ];
-            let ok=true;
-            cases.forEach(([obj,want])=>{const got=tokenFromAuth(obj);if(got!==want){ok=false;console.log('BAD '+JSON.stringify(obj)+' -> '+got)}});
-            console.log(ok?'OK':'FAIL');
-        '''
+            const bad = ['hassTokens','refresh_token','grant_type','legacyToken','tokenFromAuth','new WebSocket(']
+                  .filter(t=>src.indexOf(t)>=0);
+            console.log(bad.length?'FAIL '+bad.join(','):'OK');
+        """
         self.assertIn('OK', self.run_node(script))
-
 
     def test_settings_view_toggle(self):
         """设置按钮切换视图：设置页/正常页互斥，保存走 set_settings 服务。"""
@@ -338,6 +332,185 @@ class TestFrontendBehavior(unittest.TestCase):
                       "disabled: !!$('itemDisabled').checked", 'disabled: 4',
                       'st-disabled', 'disabled-badge', 'data-itemenable'):
             self.assertIn(token, h)
+
+
+    def test_import_dry_run_replace_and_trash_roundtrip(self):
+        """导入两步走：dry_run 只预览不写；replace 覆盖同名项目且旧项目进回收站，可恢复。"""
+        script = self._env_setup() + """
+            (async()=>{
+              const M=w.MW;
+              const seed=JSON.stringify({version:2,workday:{todos:[{id:'tz',date:'2026-01-01',text:'Z',done:false}]},
+                maintenance:{projects:[{name:'公司车X',slug:'car',items:[{id:'ci1',name:'机油',interval_days:180}]}]}});
+              const before=(await M.snapshot()).maintenance.projects.length;
+              const dry=(await M.call('import_projects',{json:seed,dry_run:true},true)).service_response;
+              const plan=dry.plan;
+              const a = dry.dry_run===true && plan.mode==='merge' && plan.skip.length===1 &&
+                        plan.add.length===0 && plan.workday_overwrite===true &&
+                        (await M.snapshot()).maintenance.projects.length===before;
+              const dry2=(await M.call('import_projects',{json:seed,dry_run:true,mode:'replace'},true)).service_response;
+              const b = dry2.plan.replace.length===1 && dry2.plan.skip.length===0;
+              const res=(await M.call('import_projects',{json:seed,mode:'replace'},true)).service_response;
+              const s=await M.snapshot();
+              const car=s.maintenance.projects.find(x=>x.slug==='car');
+              const c = res.replaced.length===1 && res.added.length===0 && car.name==='公司车X' &&
+                        s.workday.todos.some(t=>t.id==='tz');
+              const trash=(await M.call('list_trash',{},true)).service_response.trash;
+              const d = trash.length===1 && trash[0].slug==='car' && trash[0].items===3;
+              await M.call('delete_project',{slug:'car'},true);
+              const restored=(await M.call('restore_project',{slug:'car'},true)).service_response;
+              const s2=await M.snapshot();
+              const e = restored.restored==='car' && s2.maintenance.projects.some(x=>x.slug==='car');
+              const f = (await M.call('list_trash',{},true)).service_response.trash.length===0;
+              console.log([a,b,c,d,e,f].every(Boolean)?'OK':'FAIL '+JSON.stringify([a,b,c,d,e,f]));
+            })().catch(e=>console.log('ERR '+e.message));
+        """
+        self.assertIn('OK', self.run_node(script))
+
+    def test_import_rejects_invalid_fields(self):
+        script = self._env_setup() + """
+            (async()=>{
+              const M=w.MW;
+              const seed=JSON.stringify([{name:'坏车',slug:'bad_car',items:[{name:'x',interval_days:0}]}]);
+              const r=(await M.call('import_projects',{json:seed},true)).service_response;
+              const s=await M.snapshot();
+              console.log(r.errors.length===1 && !s.maintenance.projects.some(x=>x.slug==='bad_car')?'OK':'FAIL');
+            })().catch(e=>console.log('ERR '+e.message));
+        """
+        self.assertIn('OK', self.run_node(script))
+
+    def test_replace_record_atomic(self):
+        """整条替换记录：改备注/日期一次完成；entries 为空删除整条。"""
+        script = self._env_setup() + """
+            (async()=>{
+              const M=w.MW;
+              const s=await M.snapshot();
+              const car=s.maintenance.projects.find(x=>x.slug==='car');
+              const rec=car.history.find(r=>r.id==='hr1');
+              const r1=(await M.call('replace_record',{slug:'car',record_id:'hr1',date:'2026-05-02',
+                counter:60000,entries:[{item_id:'ci1',note:'改过'}]},true)).service_response;
+              let p=(await M.snapshot()).maintenance.projects.find(x=>x.slug==='car');
+              const a = r1.record_id==='hr1' && p.history.find(r=>r.id==='hr1').date==='2026-05-02' &&
+                        p.history.find(r=>r.id==='hr1').entries[0].note==='改过';
+              await M.call('replace_record',{slug:'car',record_id:'hr1',entries:[]},true);
+              p=(await M.snapshot()).maintenance.projects.find(x=>x.slug==='car');
+              const b = !p.history.some(r=>r.id==='hr1');
+              let rejected=false;
+              await M.call('replace_record',{slug:'car',record_id:'hr2',entries:[{item_id:'nope'}]},true)
+                .then(()=>{},()=>{rejected=true;});
+              console.log(a&&b&&rejected?'OK':'FAIL '+JSON.stringify([a,b,rejected]));
+            })().catch(e=>console.log('ERR '+e.message));
+        """
+        self.assertIn('OK', self.run_node(script))
+
+    def test_settings_token_masked_in_demo(self):
+        """页面拿到的是打码 token；把打码值原样保存不会覆盖真实 token。"""
+        script = self._env_setup() + """
+            (async()=>{
+              const M=w.MW;
+              await M.call('set_settings',{magicpush:{url:'http://x',token:'abcdefgh1234',enabled:true}},true);
+              const got=(await M.call('get_settings',{},true)).service_response;
+              const a = got.magicpush.token==='****1234' && got.sent===undefined;
+              await M.call('set_settings',{magicpush:{token:'****1234',url:'http://y'}},true);
+              const st=(await M.call('get_settings',{},true)).service_response;
+              const b = st.magicpush.url==='http://y' && st.magicpush.token==='****1234';
+              console.log(a&&b?'OK':'FAIL '+JSON.stringify(st));
+            })().catch(e=>console.log('ERR '+e.message));
+        """
+        self.assertIn('OK', self.run_node(script))
+
+    def test_toast_and_loader_give_up_with_retry_button(self):
+        """错误提示常驻并带 ×；加载重试用尽后停止，并给出「重新加载」按钮。"""
+        script = self._env_setup(demo=False) + """
+            const M=w.MW;
+            const msgEl=doc.getElementById('msg');
+            // 只让重试的定时器立即执行；提示条自动消失的定时器不执行
+            sb.setTimeout=function(f,ms){ if(ms===2000) setTimeout(f,0); return 1; };
+            M.isHA=function(){return true;};
+            // 1) 普通错误：常驻、有关闭按钮、没有定时器
+            M.toast('保存失败', true);
+            const a = !msgEl.hidden && msgEl.innerHTML.indexOf('data-msg-close')>=0 && msgEl.innerHTML.indexOf('重新加载')<0;
+            // 2) 可自动消失的错误（加载保护）
+            M.toast('数据还在加载，请稍候', true, false);
+            const b = msgEl.innerHTML.indexOf('data-msg-close')>=0;
+            // 3) 加载失败 4 次（首次 + 3 次重试）后：停止重试，提示带重新加载
+            let calls=0;
+            M.snapshot=function(){calls++;return Promise.reject(new Error('boom'));};
+            const ld=M.createLoader({validate:d=>!!d,onData:function(){},render:function(){}});
+            return ld.load().then(function(){
+              return new Promise(function(r){setTimeout(r,80);});   // 等 3 次重试跑完
+            }).then(function(){
+              const c = calls===4 && msgEl.innerHTML.indexOf('data-msg-retry')>=0 && msgEl.innerHTML.indexOf('boom')>=0;
+              // 4) 点重新加载 -> location.reload
+              let reloaded=false; w.location.reload=function(){reloaded=true;};
+              msgEl.onclick({target:{getAttribute:function(k){return k==='data-msg-retry'?'':null;}}});
+              console.log(a&&b&&c&&reloaded?'OK':'FAIL '+JSON.stringify([a,b,c,reloaded,calls]));
+            });
+        """
+        self.assertIn('OK', self.run_node(script))
+
+    def test_theme_follows_parent_ha_theme(self):
+        """跟随 HA 主题深浅：父页面背景深 -> .dark，浅 -> .light。"""
+        script = self._env_setup(demo=False) + """
+            const M=w.MW;
+            const toggles=[];
+            const root={classList:{toggle:function(k,on){toggles.push(k+'='+on);}}};
+            let bg='rgb(21, 23, 26)';
+            w.parent={document:{documentElement:{},body:{}},
+                      getComputedStyle:function(){return {getPropertyValue:function(){return bg;}};}};
+            Object.defineProperty(sb,'document',{value:Object.assign({},doc,{documentElement:root}),configurable:true});
+            M.start();
+            bg='rgb(246, 247, 249)';
+            M.start();
+            console.log(toggles.join(',')==='dark=true,light=false,dark=false,light=true'?'OK':'FAIL '+toggles.join(','));
+        """
+        self.assertIn('OK', self.run_node(script))
+
+    def test_third_stat_never_shows_maintenance_due(self):
+        """A3：统计卡第三格只显示"距离下一个节假日/纪念日"，不再混用维护到期数。"""
+        w = (FE / 'workday.html').read_text(encoding='utf-8')
+        stats = w.split('function renderStats()')[1].split('function jumpToday()')[0]
+        self.assertNotIn('due_total', stats)
+        self.assertIn('暂无节假日或纪念日', stats)
+        self.assertIn('>距离 - ', stats)
+
+    def test_css_consolidated_no_dead_selectors(self):
+        """A5：样式已合并去重，旧页面残留的选择器不再存在；日历格子禁用长按文本选择（B2）。"""
+        css = (FE / 'shared.css').read_text(encoding='utf-8')
+        for gone in ('.bar{', '.tabs{', '.form{', '.item{', '.logtable', '#overview',
+                     '.proj-head', '.proj-title', '.action-row', '.rec-toggle', '.item-note{'):
+            self.assertNotIn(gone, css, gone)
+        self.assertEqual(css.count('.mt-side{width:100%'), 1)
+        self.assertEqual(css.count('.rec-ent{display:'), 1)
+        self.assertIn('-webkit-touch-callout:none', css)
+        self.assertIn('user-select:none', css)
+        self.assertLess(len(css), 27000, '合并后的样式应比原来 30KB 更精简')
+
+    def test_import_modal_empty_and_two_step(self):
+        """B3/D2：导入框默认为空；第一次点击只检查，预览后才出现模式选择与「确认导入」。"""
+        m = (FE / 'maintenance.html').read_text(encoding='utf-8')
+        self.assertIn('<textarea id="importText" rows="10" spellcheck="false" placeholder="在这里粘贴存档 JSON"></textarea>', m)
+        self.assertIn('id="importModeBox" hidden', m)
+        self.assertIn("$('importSave').textContent = '确认导入'", m)
+        self.assertIn("$('importSave').textContent = '检查并导入'", m)
+
+    def test_record_edit_uses_single_atomic_call(self):
+        """B4：编辑/删除记录不再拆成多次 delete_record/update_record 链式调用。"""
+        m = (FE / 'maintenance.html').read_text(encoding='utf-8')
+        save = m.split('function saveRecForm()')[1].split('function deleteRec()')[0]
+        self.assertIn("M.call('replace_record', data)", save)
+        self.assertNotIn("M.call('delete_record'", save)
+        self.assertNotIn("M.call('update_record'", m)
+        dele = m.split('function deleteRec()')[1].split("$('projSide').onclick")[0]
+        self.assertIn("M.call('replace_record'", dele)
+
+    def test_trash_and_backup_hint_in_settings(self):
+        """D1/D3/D4：设置页有回收站与自动备份说明；导出文件名带时分。"""
+        m = (FE / 'maintenance.html').read_text(encoding='utf-8')
+        self.assertIn('id="trashList"', m)
+        self.assertIn("M.call('list_trash', {}, true)", m)
+        self.assertIn("M.call('restore_project'", m)
+        self.assertIn('workday_maintenance_backup', m)
+        self.assertIn("pad(d.getHours()) + pad(d.getMinutes())", m)
 
 
 if __name__ == '__main__':

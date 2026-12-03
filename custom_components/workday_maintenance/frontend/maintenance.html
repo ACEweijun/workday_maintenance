@@ -7,7 +7,7 @@
 <link rel="stylesheet" href="shared.css">
 </head>
 <body>
-<div id="msg" class="msg" hidden></div>
+<div id="msg" class="msg" role="status" aria-live="polite" hidden></div>
 <div class="proj-menu" id="pmMenu" hidden></div>
 
 <main class="mt-layout">
@@ -48,7 +48,12 @@
             <button class="ghost" id="setExport" title="导出全部数据（含工作日、待办、纪念日与所有维护项目）">导出全部数据 (.json)</button>
             <button class="ghost" id="setImport" title="粘贴导出存档 JSON 恢复全部数据">导入数据</button>
           </div>
-          <div class="hint" style="grid-column:1/-1">导出的是完整存档（工作日 + 维护台账），不是单个项目。</div>
+          <div class="hint" style="grid-column:1/-1">导出的是完整存档（工作日 + 维护台账），不是单个项目。每天凌晨还会自动备份一份到 /config/workday_maintenance_backup（保留最近 7 份，可在集成选项里关闭）。</div>
+        </div>
+
+        <div class="set-group"><b>回收站</b>
+          <div class="full" id="trashList"><div class="hint">回收站是空的。</div></div>
+          <div class="hint">删除的项目保留 30 天，可在这里恢复；恢复时若已有同名项目会提示先删除或改名。</div>
         </div>
 
         <div class="full modal-actions">
@@ -107,22 +112,14 @@
     <div class="modal-head"><b id="importTitle">导入数据</b>
       <button class="ghost" id="importClose" aria-label="关闭">×</button></div>
     <div class="modal-body">
-      <div class="hint">粘贴「导出」生成的存档 JSON，即可恢复全部用户数据（待办、纪念日、自定义班休 + 维护项目/小项/历史）。也兼容旧格式（项目对象或数组）。<b>同名 slug 的项目会跳过，不覆盖</b>——恢复前请先删除同名项目；工作日数据为覆盖式恢复。</div>
-      <div><textarea id="importText" rows="10">{
-  "name": "卡罗拉1.2T",
-  "need_counter": true,
-  "counter_unit": "公里",
-  "counter_label": "里程",
-  "items": [
-    { "name": "机油 + 机油滤芯", "interval_days": 180, "interval_counter": 10000 },
-    { "name": "空调滤芯", "interval_days": 365, "interval_counter": 20000 },
-    { "name": "空气滤芯", "interval_days": 365, "interval_counter": 20000 },
-    { "name": "轮胎换位", "interval_days": 365, "interval_counter": 20000 },
-    { "name": "刹车油", "interval_days": 730 },
-    { "name": "冷却液", "interval_days": 730 }
-  ]
-}</textarea></div>
-      <div class="full modal-actions"><button class="primary" id="importSave">导入</button>
+      <div class="hint">粘贴「导出全部数据」生成的存档 JSON。待办、纪念日、自定义班休会<b>整体覆盖</b>；维护项目按下面选的方式处理。也兼容旧格式（单个项目或项目数组）。粘贴后先点一次「检查并导入」看预览，再点「确认导入」才会写入。</div>
+      <div><textarea id="importText" rows="10" spellcheck="false" placeholder="在这里粘贴存档 JSON"></textarea></div>
+      <div class="full import-mode" id="importModeBox" hidden>
+        <label class="import-mode-opt"><input type="radio" name="importMode" value="merge" checked> 合并：同名项目跳过，不会改动现有项目</label>
+        <label class="import-mode-opt"><input type="radio" name="importMode" value="replace"> 覆盖：同名项目整体替换（旧项目进回收站，30 天内可恢复）</label>
+      </div>
+      <div class="hint import-preview" id="importPreview" aria-live="polite"></div>
+      <div class="full modal-actions"><button class="primary" id="importSave">检查并导入</button>
         <button class="ghost" id="importCancel">取消</button></div>
     </div>
   </div>
@@ -252,7 +249,9 @@
     renderSide();
     if (v === 'settings') loadSettings();
   }
+  var importChecked = null;   // 已检查过且文本未变的存档 -> 下一次点击才真正导入
   function loadSettings() {
+    loadTrash();
     M.call('get_settings', {}, true).then(function (res) {
       var st = (res && res.service_response) || res || {};
       var mp = st.magicpush || {}, ann = st.anniversary || {}, mt = st.maintenance || {};
@@ -475,7 +474,7 @@
       var json = res && (res.json || (res.service_response && res.service_response.json));
       if (!json) { M.toast('导出失败：没有拿到内容', true); return; }
       var d = new Date(), pad = function (x) { return x < 10 ? '0' + x : '' + x; };
-      var stamp = d.getFullYear() + pad(d.getMonth() + 1) + pad(d.getDate());
+      var stamp = d.getFullYear() + pad(d.getMonth() + 1) + pad(d.getDate()) + '_' + pad(d.getHours()) + pad(d.getMinutes());
       var blob = new Blob([json], { type: 'application/json;charset=utf-8' });
       var a = document.createElement('a');
       a.href = URL.createObjectURL(blob); a.download = 'workday_maintenance_' + stamp + '.json';
@@ -486,21 +485,76 @@
   }
   function openImport() {
     resetForms();
+    importChecked = null;
+    $('importText').value = '';
+    $('importPreview').textContent = '';
+    $('importPreview').classList.remove('err');
+    $('importModeBox').hidden = true;
+    $('importSave').textContent = '检查并导入';
     $('importMask').hidden = false;
     $('importText').focus();
   }
+  function importMode() {
+    var r = document.querySelector('input[name="importMode"]:checked');
+    return r ? r.value : 'merge';
+  }
+  function renderImportPreview(res) {
+    var plan = (res && res.plan) || {}, errs = (res && res.errors) || [];
+    var names = function (rows) { return (rows || []).map(function (r) { return r.name; }).join('、'); };
+    var lines = [];
+    if (plan.workday_overwrite) lines.push('待办、纪念日、自定义班休：整体覆盖');
+    lines.push('新增 ' + (plan.add || []).length + ' 个项目' + (plan.add && plan.add.length ? '：' + names(plan.add) : ''));
+    var same = plan.mode === 'replace' ? plan.replace : plan.skip;
+    lines.push((plan.mode === 'replace' ? '覆盖 ' : '跳过 ') + (same || []).length + ' 个同名项目' +
+      (same && same.length ? '：' + names(same) : ''));
+    if (errs.length) lines.push(errs.length + ' 处字段不合法，对应项目不会导入：' + errs[0]);
+    $('importPreview').innerHTML = lines.map(function (l) { return '<div>' + M.esc(l) + '</div>'; }).join('');
+    $('importPreview').classList.toggle('err', errs.length > 0);
+    $('importModeBox').hidden = false;
+    $('importSave').textContent = '确认导入';
+  }
   function submitImport() {
     var text = $('importText').value.trim();
-    if (!text) { M.toast('先粘贴 JSON', true); return; }
+    if (!text) { M.toast('先粘贴 JSON'); return; }
     var btn = $('importSave'); btn.disabled = true;
-    M.call('import_projects', { json: text }, true).then(function (res) {
-      hideModals();
-      if (view === 'settings') showView('normal');  // 从设置页发起的导入：回到台账让用户看到结果
-      var added = (res && res.added) || [], errs = (res && res.errors) || [];
-      if (errs.length) M.toast('已导入 ' + added.length + ' 个项目；' + errs.length + ' 条跳过：' + errs[0], true);
-      else M.toast('已导入 ' + added.length + ' 个项目');
-    }).catch(function (e) { M.toast('导入失败：' + e.message, true); })
+    var mode = importMode(), done;
+    if (importChecked && importChecked === text) {
+      // 第二次点击：文本没改过，按预览的方式真正写入
+      done = M.call('import_projects', { json: text, mode: mode }, true).then(function (res) {
+        hideModals();
+        importChecked = null;
+        if (view === 'settings') showView('normal');  // 从设置页发起的导入：回到台账让用户看到结果
+        var added = (res && res.added) || [], replaced = (res && res.replaced) || [], errs = (res && res.errors) || [];
+        M.toast('已导入：新增 ' + added.length + ' 个项目' + (replaced.length ? '，覆盖 ' + replaced.length + ' 个' : '') +
+          (errs.length ? '；' + errs.length + ' 个项目因字段不合法被跳过' : ''), !!errs.length);
+        load();
+      });
+    } else {
+      // 第一次点击：只检查不写入，把预览给用户看
+      $('importPreview').classList.remove('err');
+      $('importPreview').textContent = '正在检查…';
+      done = M.call('import_projects', { json: text, mode: mode, dry_run: true }, true).then(function (res) {
+        importChecked = text;
+        renderImportPreview(res);
+        var plan = (res && res.plan) || {};
+        if (!(plan.add || []).length && !((plan.replace || []).length + (plan.skip || []).length)) {
+          M.toast('存档里没有可导入的项目');
+        }
+      });
+    }
+    done.catch(function (e) { M.toast('导入失败：' + e.message, true); })
       .finally(function () { btn.disabled = false; });
+  }
+  // ---- 回收站 ----
+  function loadTrash() {
+    M.call('list_trash', {}, true).then(function (res) {
+      var list = (res && res.trash) || [];
+      $('trashList').innerHTML = list.length ? list.map(function (t) {
+        return '<div class="row trash-row"><span class="sub">' + M.esc(t.deleted_at || '') + '</span>' +
+          '<span class="txt">' + M.esc(t.name || t.slug) + ' · ' + (t.items || 0) + ' 个小项 · ' + (t.history || 0) + ' 条记录</span>' +
+          '<button class="ghost" data-restore="' + M.esc(t.slug) + '">恢复</button></div>';
+      }).join('') : '<div class="hint">回收站是空的。</div>';
+    }).catch(function () { /* 回收站读取失败不影响其它设置 */ });
   }
   function openForm(edit) {
     resetForms();
@@ -635,27 +689,16 @@
       if (form.counter != null) data.counter = form.counter;
       done = M.call('log_service', data).then(load);
     } else {
+      // 整条记录一次性替换（原子）：保留未聚焦的小项条目，只改本次勾选的部分
       var rec = recordById(recId) || { entries: [] };
       var focus = $('recFocus').value;
-      var original = {};
-      (rec.entries || []).forEach(function (e) { if (!focus || e.item_id === focus) original[e.item_id] = true; });
-      var ops = [];
-      Object.keys(original).forEach(function (id) {
-        if (form.ids.indexOf(id) < 0) {
-          ops.push(function () {
-            return M.call('delete_record', { slug: slug, record_id: recId, item_id: id });
-          });
-        }
-      });
-      form.ids.forEach(function (id) {
-        ops.push(function () {
-          return M.call('update_record', { slug: slug, record_id: recId, item_id: id,
-            date: form.date, counter: form.counter, note: form.notes[id] || '' });
-        });
-      });
-      var chain = Promise.resolve();
-      ops.forEach(function (f) { chain = chain.then(f); });
-      done = chain.then(load);
+      var others = (rec.entries || []).filter(function (e) { return !(focus && e.item_id === focus); })
+        .map(function (e) { return { item_id: e.item_id, note: e.note || '' }; });
+      var entries = others.concat(form.ids.map(function (id) {
+        return { item_id: id, note: form.notes[id] || '' };
+      }));
+      var data = { slug: slug, record_id: recId, date: form.date, counter: form.counter, entries: entries };
+      done = M.call('replace_record', data).then(load);
     }
     hideModals();
     done.catch(function (e) { M.toast(e.message, true); })
@@ -666,16 +709,13 @@
     if (!armDel('record')) { $('recDelete').textContent = $('recFocus').value ? '确认移除这条记录' : '确认删除这次记录'; return; }
     var rec = recordById(recId); if (!rec) return;
     var focus = $('recFocus').value;
-    var entries = focus ? (rec.entries || []).filter(function (e) { return e.item_id === focus; }) : (rec.entries || []);
-    var ops = entries.map(function (e) {
-      return function () {
-        return M.call('delete_record', { slug: slug, record_id: recId, item_id: e.item_id });
-      };
-    });
+    // 一次调用完成：去掉聚焦小项的条目；没有聚焦项即删除整条记录
+    var entries = (rec.entries || [])
+      .filter(function (e) { return !(focus && e.item_id === focus); })
+      .map(function (e) { return { item_id: e.item_id, note: e.note || '' }; });
     hideModals();
-    var chain = Promise.resolve();
-    ops.forEach(function (f) { chain = chain.then(f); });
-    chain.then(load).catch(function (e) { M.toast(e.message, true); });
+    M.call('replace_record', { slug: slug, record_id: recId, entries: entries })
+      .then(load).catch(function (e) { M.toast(e.message, true); });
   }
 
   $('projSide').onclick = function (e) {
@@ -701,6 +741,25 @@
   $('projClose').onclick = resetForms;
   $('projDelete').onclick = deleteProject;
   $('importSave').onclick = submitImport;
+  $('importText').oninput = function () {
+    // 文本改了：之前的检查结果作废，需要重新检查
+    importChecked = null;
+    $('importSave').textContent = '检查并导入';
+    $('importPreview').textContent = '';
+  };
+  $('importModeBox').onchange = function () {
+    importChecked = null;
+    $('importSave').textContent = '检查并导入';
+  };
+  $('trashList').onclick = function (e) {
+    var btn = e.target.closest && e.target.closest('[data-restore]');
+    if (!btn || btn.disabled) return;
+    btn.disabled = true; btn.textContent = '恢复中…';
+    M.call('restore_project', { slug: btn.dataset.restore }, true).then(function () {
+      M.toast('已恢复到台账');
+      loadTrash(); load();
+    }).catch(function (e) { M.toast(e.message, true); btn.disabled = false; btn.textContent = '恢复'; });
+  };
   $('importClose').onclick = resetForms;
   $('importCancel').onclick = resetForms;
   document.addEventListener('click', function (e) {

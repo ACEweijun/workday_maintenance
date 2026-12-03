@@ -1,9 +1,14 @@
+/* workday_maintenance 两页共用层：HA 连接、读写、变更订阅、提示条、主题同步、公共助手。
+ *
+ * 连接策略：面板是 HA 侧边栏里的 iframe，只认父页面的 hassConnection（{auth, conn}）。
+ * 不再自己解析 localStorage / 刷新 token / 自建 WebSocket——那套逻辑脆弱且难维护，
+ * 直接把页面地址复制到新标签页打开会提示"请从侧边栏打开"（这是有意的）。
+ */
 window.MW = (function () {
   'use strict';
   var DOMAIN = 'workday_maintenance';
   var EVENT = 'workday_maintenance_updated';
-  var token = null, tokenExp = 0, listeners = [], sock = null, closed = false, ready = false, pending = {}, seq = 0;
-  var connSubscribed = false, connUnsub = null;
+  var listeners = [], connSubscribed = false, connUnsub = null, closed = false, ready = false;
 
   function $(id) { return document.getElementById(id); }
   function esc(value) {
@@ -14,13 +19,8 @@ window.MW = (function () {
   function isHA() {
     return location.protocol === 'http:' || location.protocol === 'https:';
   }
-  function readTokens() {
-    try { var raw = localStorage.getItem('hassTokens'); return raw ? JSON.parse(raw) : null; }
-    catch (e) { return null; }
-  }
   // 从候选对象里取出"真正的" conn（带 callWS 的那个）。
-  // 新版 HA 前端的 window.hassConnection 是 {auth, conn} 形态；旧版是裸 conn；
-  // 也可能是 Promise。直接当 conn 用会拿到没有 callWS 的对象，导致静默退化到 REST 后 401。
+  // HA 前端的 window.hassConnection 是 {auth, conn}；旧版是裸 conn；也可能是 Promise。
   function extractConn(v) {
     if (!v) return null;
     if (typeof v.callWS === 'function') return v;          // 已经是 conn
@@ -35,7 +35,6 @@ window.MW = (function () {
         cands.push(window.parent.hassConnection);
       }
     } catch (e) {}
-    // 依次尝试：可能是 Promise，需 await 后再解包
     if (!cands.length) return null;   // 没有候选时返回 null（保持"无父连接"语义）
     var tries = cands.map(function (c) {
       return Promise.resolve(c).then(extractConn).catch(function () { return null; });
@@ -45,103 +44,13 @@ window.MW = (function () {
       return null;
     });
   }
-  // 返回父页面完整的 {auth, conn} 结构（手机 App 的 token 在 auth.data.access_token，
-  // 只保留 conn 会丢掉 auth，所以取 token 必须从这里取）。
-  function parentAuthInfo() {
-    var cands = [];
-    try { if (window.hassConnection) cands.push(window.hassConnection); } catch (e) {}
-    try {
-      if (window.parent && window.parent !== window && window.parent.hassConnection) {
-        cands.push(window.parent.hassConnection);
-      }
-    } catch (e) {}
-    if (!cands.length) return Promise.resolve(null);
-    return Promise.all(cands.map(function (c) {
-      return Promise.resolve(c).catch(function () { return null; });
-    })).then(function (list) {
-      for (var i = 0; i < list.length; i++) if (list[i]) return list[i];
-      return null;
-    });
-  }
-  function tokenFromAuth(x) {
-    if (!x) return null;
-    var a = x.auth || (x.options && x.options.auth) || null;
-    // 先取 authToken（可能独立于 auth 对象存在），再取 auth 下的各种位置
-    var direct = x.options && x.options.authToken;
-    if (direct) return direct;
-    if (!a) return null;
-    return a.accessToken || a.access_token ||
-           (a.data && a.data.access_token) ||
-           (a.data && a.data.accessToken) || null;
-  }
-  function legacyToken() {
-    var now = Math.floor(Date.now() / 1000);
-    var t = readTokens();
-    if (!t || !t.access_token) return Promise.resolve(null);
-    if (!t.expires || Number(t.expires) > now + 60) {
-      token = t.access_token;
-      tokenExp = Number(t.expires) || now + 1800;
-      return Promise.resolve(token);
-    }
-    if (!t.refresh_token || !isHA()) return Promise.resolve(null);
-    var body = new URLSearchParams({
-      grant_type: 'refresh_token', refresh_token: t.refresh_token,
-      client_id: t.clientId || ''
-    });
-    return fetch(location.origin + '/auth/token', {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
-      body: body.toString()
-    }).then(function (r) { return r.ok ? r.json() : null; })
-      .then(function (j) {
-        if (!j || !j.access_token) return null;
-        token = j.access_token;
-        tokenExp = now + (Number(j.expires_in) || 1800);
-        return token;
-      }).catch(function () { return null; });
-  }
-  function resolveToken() {
-    var now = Math.floor(Date.now() / 1000);
-    if (token && tokenExp > now + 30) return Promise.resolve(token);
-    token = null;
-    var infoP = parentAuthInfo();
-    if (infoP) {
-      return infoP.then(function (info) {
-        var tk = tokenFromAuth(info) || tokenFromAuth(info && info.conn);
-        if (!tk) return legacyToken();
-        token = tk;
-        tokenExp = now + 60;
-        return token;
-      }).catch(function () { return legacyToken(); });
-    }
-    return legacyToken();
-  }
-  function callViaConn(c, service, data, wantResponse) {
-    var msg = { type: 'call_service', domain: DOMAIN, service: service,
-      service_data: data || {}, return_response: !!wantResponse };
-    return c.callWS(msg).then(function (res) { return wantResponse ? unwrap(res) : res; });
-  }
-  function api(path, opt, retried) {
-    return resolveToken().then(function (tk) {
-      if (!tk) throw new Error('未获取到 HA 登录态');
-      opt = opt || {};
-      opt.headers = Object.assign({}, opt.headers || {}, {
-        Authorization: 'Bearer ' + tk, 'Content-Type': 'application/json'
-      });
-      return fetch(location.origin + path, opt);
-    }).then(function (r) {
-      if (r.status === 401 && (retried || 0) < 3) {
-        // 令牌可能刚好过期：清掉缓存重新取，并退避等待 HA 前端刷新令牌
-        token = null; tokenExp = 0;
-        var attempt = (retried || 0) + 1;
-        return new Promise(function (r2) { setTimeout(r2, 300 * attempt); })
-          .then(function () { return api(path, opt, attempt); });
-      }
-      if (r.status === 401) {
-        throw new Error('登录态已失效，请刷新页面重新登录 Home Assistant');
-      }
-      if (!r.ok) return r.text().then(function (t) { throw new Error('请求失败 ' + r.status + ' ' + t.slice(0, 200)); });
-      return r.text().then(function (t) { return t ? JSON.parse(t) : null; });
+  var NO_CONN = '未连接到 Home Assistant，请从侧边栏打开本页面';
+  function requireConn() {
+    var connP = parentHassConn();
+    if (!connP) return Promise.reject(new Error(NO_CONN));
+    return connP.then(function (c) {
+      if (!c) throw new Error(NO_CONN);
+      return c;
     });
   }
   function unwrap(x) {
@@ -151,51 +60,20 @@ window.MW = (function () {
     }
     return x;
   }
-  function call(service, data, wantResponse) {
-    var connP = parentHassConn();
-    if (connP) {
-      return connP.then(function (c) {
-        if (!c) throw new Error('父页面连接不可用');
-        return callViaConn(c, service, data, wantResponse);
-      })
-        .catch(function () {
-          var path = '/api/services/' + DOMAIN + '/' + service + (wantResponse ? '?return_response=true' : '');
-          return api(path, { method: 'POST', body: JSON.stringify(data || {}) })
-            .then(wantResponse ? unwrap : function (x) { return x; });
-        });
-    }
-    var path = '/api/services/' + DOMAIN + '/' + service + (wantResponse ? '?return_response=true' : '');
-    return api(path, { method: 'POST', body: JSON.stringify(data || {}) })
-      .then(wantResponse ? unwrap : function (x) { return x; });
+  function callViaConn(c, service, data, wantResponse) {
+    var msg = { type: 'call_service', domain: DOMAIN, service: service,
+      service_data: data || {}, return_response: !!wantResponse };
+    return c.callWS(msg).then(function (res) { return wantResponse ? unwrap(res) : res; });
   }
-  function snapshotViaWS() {
-    return new Promise(function (resolve, reject) {
-      if (!sock || sock.readyState !== 1) { reject(new Error('WS 未连接')); return; }
-      var id = 100 + (++seq);
-      var timer = setTimeout(function () {
-        delete pending[id];
-        reject(new Error('WS 快照超时'));
-      }, 3000);
-      pending[id] = function (ok, result) {
-        clearTimeout(timer);
-        if (ok && result && result.workday) resolve(result);
-        else reject(new Error('WS 快照无数据'));
-      };
-      try { sock.send(JSON.stringify({ type: 'workday_maintenance/snapshot', id: id })); }
-      catch (e) { delete pending[id]; clearTimeout(timer); reject(e); }
+  function call(service, data, wantResponse) {
+    return requireConn().then(function (c) {
+      return callViaConn(c, service, data, wantResponse);
     });
   }
   function snapshot() {
-    var connP = parentHassConn();
-    if (connP) {
-      return connP.then(function (c) {
-        if (!c) throw new Error('父页面连接不可用');
-        return c.callWS({ type: DOMAIN + '/snapshot' });
-      }).catch(function () {
-        return snapshotViaWS().catch(function () { return call('get_snapshot', {}, true); });
-      });
-    }
-    return snapshotViaWS().catch(function () { return call('get_snapshot', {}, true); });
+    return requireConn().then(function (c) {
+      return c.callWS({ type: 'workday_maintenance/snapshot' });
+    });
   }
   function onUpdate(fn) { if (typeof fn === 'function') listeners.push(fn); }
   function broadcast(scope) {
@@ -203,65 +81,43 @@ window.MW = (function () {
   }
   function connect() {
     if (!isHA() || closed) return;
-    var connP = parentHassConn();
-    if (connP) {
-      if (connSubscribed) return;
-      connP.then(function (c) {
-        if (closed || connSubscribed || !c) return;
-        connSubscribed = true;
-        try {
-          c.subscribeEvents(function (ev) {
-            broadcast((ev && ev.data && ev.data.scope) || 'all');
-          }, EVENT).then(function (unsub) { connUnsub = unsub; });
-        } catch (e) {}
-      }).catch(function () {});
-      return;
-    }
-    if (sock && (sock.readyState === 0 || sock.readyState === 1)) return;
-    var proto = location.protocol === 'https:' ? 'wss:' : 'ws:';
-    try { sock = new WebSocket(proto + '//' + location.host + '/api/websocket'); }
-    catch (e) { return; }
-    sock.onmessage = function (ev) {
-      var msg;
-      try { msg = JSON.parse(ev.data); } catch (e) { return; }
-      if (msg.type === 'auth_required') {
-        resolveToken().then(function (tk) {
-          if (tk && sock && sock.readyState === 1) {
-            sock.send(JSON.stringify({ type: 'auth', access_token: tk }));
-          }
-        });
-      } else if (msg.type === 'auth_ok') {
-        sock.send(JSON.stringify({ type: 'subscribe_events', id: 1, event_type: EVENT }));
-      } else if (msg.type === 'result' && pending[msg.id]) {
-        var cb = pending[msg.id]; delete pending[msg.id];
-        cb(msg.success, msg.result);
-      } else if (msg.type === 'event') {
-        broadcast((msg.event && msg.event.data && msg.event.data.scope) || 'all');
-      } else if (msg.type === 'auth_invalid') {
-        toast('HA 登录态失效，请重新登录', true);
-      }
-    };
-    sock.onclose = function () {
-      sock = null;
-      Object.keys(pending).forEach(function (k) {
-        pending[k](false, null); delete pending[k];
-      });
-      if (closed) return;
-      setTimeout(function () { connect(); }, 5000);
-    };
+    if (connSubscribed) return;
+    requireConn().then(function (c) {
+      if (closed || connSubscribed) return;
+      connSubscribed = true;
+      try {
+        c.subscribeEvents(function (ev) {
+          broadcast((ev && ev.data && ev.data.scope) || 'all');
+        }, EVENT).then(function (unsub) { connUnsub = unsub; });
+      } catch (e) {}
+    }).catch(function () { /* 未在 HA 内打开：start() 已给出提示 */ });
   }
+  // ── 提示条 ────────────────────────────────────────────────
+  // 普通提示 2.5 秒自动消失；错误默认常驻，右侧 × 手动关闭；sticky=true 时附带「重新加载」。
   var toastTimer = null;
-  function toast(text, isErr) {
+  function toast(text, isErr, opt) {
     var el = $('msg');
     if (toastTimer) { clearTimeout(toastTimer); toastTimer = null; }
     if (!el) return;
-    el.textContent = text || '';
-    el.hidden = !text;
+    var msg = text || '';
+    var sticky = !!(isErr && opt !== false);   // opt === false 表示"错误但可自动消失"
+    var withRetry = sticky && opt === true;
+    el.innerHTML = msg
+      ? '<span class="msg-text">' + esc(msg) + '</span>' +
+        (withRetry ? '<button type="button" class="msg-btn" data-msg-retry>重新加载</button>' : '') +
+        (isErr ? '<button type="button" class="msg-close" data-msg-close aria-label="关闭">×</button>' : '')
+      : '';
+    el.hidden = !msg;
     el.className = 'msg' + (isErr ? ' err' : '');
-    // 自动消失：普通提示 2.5 秒，错误 4 秒；空文本立即隐藏无需定时器。
-    if (text) {
+    el.onclick = function (e) {
+      var t = e && e.target;
+      if (!t || !t.getAttribute) return;
+      if (t.getAttribute('data-msg-close') !== null) { toast(''); return; }
+      if (t.getAttribute('data-msg-retry') !== null) location.reload();
+    };
+    if (msg && !sticky) {
       toastTimer = setTimeout(function () {
-        el.textContent = ''; el.hidden = true; toastTimer = null;
+        el.innerHTML = ''; el.hidden = true; toastTimer = null;
       }, isErr ? 4000 : 2500);
     }
   }
@@ -271,9 +127,12 @@ window.MW = (function () {
   }
   function guard(e) {
     if (ready) return;
+    var t = e.target;
+    // 提示条里的按钮（重新加载 / 关闭）不受加载保护拦截。
+    if (t && t.closest && t.closest('#msg')) return;
     e.preventDefault();
     e.stopPropagation();
-    toast('数据还在加载，请稍候', true);
+    toast('数据还在加载，请稍候', true, false);
   }
   function installGuards() {
     document.addEventListener('click', guard, true);
@@ -284,9 +143,36 @@ window.MW = (function () {
     });
     window.addEventListener('beforeunload', function () {
       closed = true;
-      if (sock) { try { sock.close(); } catch (err) { } }
       if (connUnsub) { try { connUnsub(); } catch (err) { } }
     });
+  }
+  // ── 主题同步：跟随 HA 当前主题的深浅，而不是只看系统设置 ──
+  function isDarkColor(color) {
+    var m = String(color || '').match(/rgba?\(\s*([\d.]+)[,\s]+([\d.]+)[,\s]+([\d.]+)/);
+    if (!m) return null;
+    var l = (0.2126 * Number(m[1]) + 0.7152 * Number(m[2]) + 0.0722 * Number(m[3])) / 255;
+    return l < 0.5;
+  }
+  function syncTheme() {
+    if (!window.parent || window.parent === window) return;   // 本地预览：跟随系统
+    try {
+      var doc = window.parent.document, win = window.parent;
+      var rootStyle = win.getComputedStyle(doc.documentElement);
+      var bg = rootStyle.getPropertyValue('--primary-background-color') ||
+               win.getComputedStyle(doc.body).backgroundColor;
+      var dark = isDarkColor(bg);
+      if (dark === null) return;
+      document.documentElement.classList.toggle('dark', dark);
+      document.documentElement.classList.toggle('light', !dark);
+    } catch (e) { /* 取不到父页面主题：保持跟随系统 */ }
+  }
+  function watchTheme() {
+    syncTheme();
+    try {
+      if (!window.parent || window.parent === window || typeof MutationObserver !== 'function') return;
+      var target = window.parent.document.documentElement;
+      new MutationObserver(syncTheme).observe(target, { attributes: true, attributeFilter: ['style', 'class'] });
+    } catch (e) { /* 跨域等情况忽略 */ }
   }
   function today() {
     var d = new Date();
@@ -298,6 +184,7 @@ window.MW = (function () {
   }
   function start() {
     installGuards();
+    watchTheme();
     if (!isHA()) { toast('预览模式 · 部署到 Home Assistant 后从侧边栏打开', true); return; }
     toast('正在加载数据…');
     connect();
@@ -379,6 +266,7 @@ window.MW = (function () {
 
   // 通用加载骨架：两页 load() 的 busy/snapshot/重试逻辑完全相同，业务差异用回调注入。
   // opts: { validate(d)->bool, onData(d), render() }
+  // 失败自动重试 3 次；用尽后停止并给出常驻提示 + 「重新加载」按钮，不再静默卡在"正在加载"。
   function createLoader(opts) {
     var busy = false, retries = 0;
     function retryLoad() {
@@ -401,7 +289,12 @@ window.MW = (function () {
         opts.render();
       }).catch(function (e) {
         api.setReady(false);
-        api.toast('加载失败：' + e.message + '，自动重试中', true);
+        var err = (e && e.message) ? e.message : String(e);
+        if (retries >= 3) {
+          api.toast('加载失败：' + err, true, true);
+          return;
+        }
+        api.toast('加载失败：' + err + '，自动重试中', true, false);
         retryLoad();
       }).finally(function () { busy = false; });
     }
