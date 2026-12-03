@@ -168,8 +168,9 @@ frontend/
    以前在读路径清理 todo 并写盘，刷新与用户保存并发时会静默吞掉用户数据。`import_projects` 的 `dry_run` 同理，只读 `store.async_load()`。
 2. **写盘前的附带动作用 `before_save` 钩子**：删除项目进回收站、覆盖导入的旧项目进回收站，都通过 `async_mutate(..., before_save=...)`。
    它在主数据落盘**之前**执行；它失败则主数据也不保存，不会出现"项目删了但回收站没存"。
-3. **前端只认父页面连接**：面板是 HA 侧边栏里的 iframe，所有读写都走 `window.parent.hassConnection`（`{auth, conn}`）。
-   不要再加回读 `localStorage.hassTokens` / 刷新 token / 自建 WebSocket 的逻辑——那套代码曾因 HA 改 token 位置而反复失效。
+3. **前端连接是三级兜底链，别砍**：父页面 `hassConnection` 直接 callWS -> 父页面 / localStorage 的 token 走 REST API -> 快照还有自建 WebSocket 兜底。
+   v2.16.0 曾删掉后两级"简化"连接层，结果手机 Companion App 里父页面连接拿不到 callWS 通道、又没有 token 可走 REST，两个页面全挂（v2.16.3 恢复）。
+   手机 App 的 token 在 `auth.data.access_token`，App 的 localStorage 里没有 `hassTokens`——两条路径都要留。
 4. **HTML 闭合标签要成对**：`normalView` 曾经提前闭合，导致切到设置页时小项和历史仍显示。
    改完 HTML 结构跑 `TestViewDomStructure`（栈式校验）。
 5. **服务实现在 services.py**：`__init__.py` 里找不到 `async def set_todos` 是正常的，别以为丢了。

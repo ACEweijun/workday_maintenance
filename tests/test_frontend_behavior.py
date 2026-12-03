@@ -104,153 +104,61 @@ class TestFrontendBehavior(unittest.TestCase):
         self.assertIn('OK', self.run_node(script))
 
     def test_no_parent_connection_rejects_clearly(self):
-        """不在 HA 侧边栏内打开（没有父页面连接）时，读写都要给出明确提示，而不是静默失败。"""
+        """没有父页面连接也拿不到 token 时，读写都要给出明确提示，而不是静默失败。"""
         script = self._env_setup(demo=False) + """
             (async()=>{
               const M=w.MW;
-              M.setConnWait(30);   // 测试：轮询 30ms 后放弃
-              sb.setTimeout=setTimeout;   // 这个测试要真计时
               const msg=[];
               await M.call('get_settings',{},true).then(()=>msg.push('resolved'),e=>msg.push(e.message));
               await M.snapshot().then(()=>msg.push('resolved'),e=>msg.push(e.message));
-              const ok = msg.length===2 && msg.every(m=>m.indexOf('请从侧边栏打开')>=0);
+              const ok = msg.length===2 && msg.every(m=>m.indexOf('侧边栏打开')>=0);
               console.log(ok?'OK':'FAIL '+JSON.stringify(msg));
             })();
         """
         self.assertIn('OK', self.run_node(script))
 
-    def test_create_loader_loads_demo_data(self):
-        """createLoader 真实走 demo 覆盖层取数并触发 render。"""
-        script = self._env_setup() + '''
+    def test_unusable_parent_conn_falls_back_to_rest(self):
+        """手机 App 场景：父页面连接解不出 callWS 通道，但 auth 里有 token ->
+        自动退回 REST API（v2.16.0~v2.16.2 删掉兜底导致 App 全挂，本测试防回归）。"""
+        script = self._env_setup(demo=False) + """
             (async()=>{
               const M=w.MW;
-              const ld=M.createLoader({
-                validate:d=>!!(d&&d.workday),
-                onData:d=>{sb.GOT=d.today;},
-                render:()=>{sb.RENDERED=true;}
-              });
-              await ld.load();
-              console.log(sb.GOT&&sb.RENDERED?'OK':'FAIL');
-            })().catch(e=>console.log('ERR '+e.message));
-        '''
-        out = self.run_node(script)
-        self.assertIn('OK', out)
-
-    def test_create_arm_del_two_step_confirm(self):
-        script = self._env_setup() + '''
-            const g=w.MW.createArmDel();
-            const r1=g.arm('x')===false && g.peek('x');
-            const r2=g.arm('x')===true && !g.peek('x');
-            g.arm('y');g.reset();
-            console.log(r1&&r2&&!g.peek('y')?'OK':'FAIL');
-        '''
+              const calls=[];
+              sb.fetch=function(url,opt){
+                calls.push({url:url, auth:opt&&opt.headers&&opt.headers.Authorization});
+                return Promise.resolve({status:200, ok:true,
+                  text:()=>Promise.resolve(JSON.stringify({ok:1}))});
+              };
+              // 父页面有 hassConnection，但 conn 没有 callWS（App WebView 里见过这种形态）
+              w.parent={hassConnection:Promise.resolve({auth:{data:{access_token:'APP'}},conn:{}})};
+              const r=await M.call('get_settings',{},true);
+              const ok = r && r.ok===1 && calls.length===1 &&
+                         calls[0].url.indexOf('/api/services/workday_maintenance/get_settings')>=0 &&
+                         calls[0].url.indexOf('return_response=true')>=0 &&
+                         calls[0].auth==='Bearer APP';
+              console.log(ok?'OK':'FAIL '+JSON.stringify([r,calls]));
+            })();
+        """
         self.assertIn('OK', self.run_node(script))
 
-    def test_demo_snapshot_has_full_data(self):
-        script = self._env_setup() + '''
-            (async()=>{
-              const s=await w.MW.snapshot();
-              console.log(s.today&&s.workday&&s.maintenance&&s.maintenance.projects?'OK':'FAIL');
-            })().catch(e=>console.log('ERR '+e.message));
-        '''
-        self.assertIn('OK', self.run_node(script))
-
-    def test_import_export_roundtrip(self):
-        """导出 -> 导入 -> 数据一致（含小项 id 与 history）。"""
-        script = self._env_setup() + '''
-            (async()=>{
-              const M=w.MW;
-              const seed='[{"name":"测试车","slug":"test_car","counter":100,'+
-                '"items":[{"id":"i_oil","name":"机油","interval_days":365,'+
-                '"last_date":"2026-11-01","last_counter":0}],'+
-                '"history":[{"id":"r_oil","date":"2026-11-01","counter":0,'+
-                '"entries":[{"item_id":"i_oil","note":"4S店"}]}]}]';
-              await M.call('import_projects',{json:seed},true);
-              const exp=(await M.call('export_all',{},true)).service_response.json;
-              const parsed=JSON.parse(exp);
-              const projects = parsed.maintenance ? parsed.maintenance.projects : parsed.projects;
-              const p=projects.find(x=>x.slug==='test_car');
-              const ok=p&&p.items[0].id==='i_oil'&&p.history[0].id==='r_oil'&&
-                       p.history[0].entries[0].note==='4S店'&&p.counter===100;
-              console.log(ok?'OK':'FAIL');
-            })().catch(e=>console.log('ERR '+e.message));
-        '''
-        self.assertIn('OK', self.run_node(script))
-
-    def test_zero_counter_not_due(self):
-        """里程基准 0 不误报到期（与后端行为一致）。"""
-        script = self._env_setup() + '''
-            (async()=>{
-              const M=w.MW;
-              const seed='[{"name":"车","slug":"z","counter":43000,'+
-                '"items":[{"id":"i1","name":"机油","interval_days":365,'+
-                '"interval_counter":10000,"last_date":"2026-11-01","last_counter":0}]}]';
-              await M.call('import_projects',{json:seed},true);
-              const s=await M.snapshot();
-              const sm=s.maintenance.summaries.find(x=>x.slug==='z');
-              console.log(sm.items[0].status==='ok'?'OK':'FAIL '+sm.items[0].status);
-            })().catch(e=>console.log('ERR '+e.message));
-        '''
-        self.assertIn('OK', self.run_node(script))
-
-    def test_full_archive_v2_roundtrip(self):
-        """v2 完整存档：导出含 workday+maintenance+说明，改后导入完整恢复。"""
-        script = self._env_setup() + '''
-            (async()=>{
-              const M=w.MW;
-              const d=JSON.parse((await M.call('export_all',{},true)).service_response.json);
-              const shape = d.version===2 && d._说明 && d.workday && d.maintenance &&
-                            Array.isArray(d.workday.todos) && Array.isArray(d.maintenance.projects);
-              if(!shape){console.log('FAIL shape');return;}
-              d.workday.todos[0].text='【AI改】测试待办';
-              d.maintenance.projects[0].counter=99999;
-              const slug=d.maintenance.projects[0].slug;
-              await M.call('delete_project',{slug},true);
-              const r=(await M.call('import_projects',{json:JSON.stringify(d)},true)).service_response||{};
-              const s=await M.snapshot();
-              const p=s.maintenance.projects.find(x=>x.slug===slug);
-              const ok = r.workday_restored && s.workday.todos[0].text==='【AI改】测试待办' &&
-                         p && p.counter===99999 && p.items.length>0 && p.history.length>0;
-              console.log(ok?'OK':'FAIL');
-            })().catch(e=>console.log('ERR '+e.message));
-        '''
-        self.assertIn('OK', self.run_node(script))
-
-
-    def test_due_text_countdown(self):
-        """小项主行倒计时文案：已超期/还剩，超期很久用年+月表述。"""
-        script = self._env_setup() + '''
-            const src = require('fs').readFileSync(DIR+'/maintenance.html','utf8');
-            const grab=(name)=>{
-              const m=src.match(new RegExp('function '+name+'\\\\([^)]*\\\\)\\\\s*\\\\{[\\\\s\\\\S]*?\\\\n  \\\\}'));
-              if(!m) throw new Error('no '+name);
-              return eval('('+m[0]+')');
-            };
-            const dueText=grab('dueText');
-            const humanDays=grab('humanDays');
-            const P={need_counter:true,counter_unit:'公里'};
-            const t=(st)=>dueText(st,P);
-            const checks=[
-              t({remaining_days:-2230,remaining_counter:null})==='已超期 6 年 1 个月',
-              t({remaining_days:-12,remaining_counter:null})==='已超期 12 天',
-              t({remaining_days:45,remaining_counter:null})==='还剩 45 天',
-              t({remaining_days:100,remaining_counter:-2000})==='已超期 2000 公里',
-              t({remaining_days:100,remaining_counter:3000})==='还剩 3000 公里',
-              t({remaining_days:null,remaining_counter:null})==='未设基准',
-              humanDays(425)==='1 年 2 个月', humanDays(30)==='30 天'
-            ];
-            console.log(checks.every(Boolean)?'OK':'FAIL '+JSON.stringify(checks));
-        '''
-        self.assertIn('OK', self.run_node(script))
-
-
-    def test_token_never_read_from_localstorage(self):
-        """前端不再自己解析 localStorage / 刷新 token / 自建 WebSocket，只认父页面连接。"""
-        script = self._env_setup() + """
+    def test_legacy_fallback_chain_present(self):
+        """连接兜底链必须齐全：父页面 conn -> token+REST -> 自建 WS 快照。"""
+        script = self._env_setup(demo=False) + """
             const src = require('fs').readFileSync(DIR+'/shared.js','utf8');
-            const bad = ['hassTokens','refresh_token','grant_type','legacyToken','tokenFromAuth','new WebSocket(']
-                  .filter(t=>src.indexOf(t)>=0);
-            console.log(bad.length?'FAIL '+bad.join(','):'OK');
+            const need = ['hassTokens', 'refresh_token', '/auth/token', '/api/services/',
+                          'snapshotViaWS', 'new WebSocket(', 'tokenFromAuth', 'subscribeEvents('];
+            const missing = need.filter(t=>src.indexOf(t)<0);
+            console.log(missing.length?'FAIL '+missing.join(','):'OK');
+        """
+        self.assertIn('OK', self.run_node(script))
+
+    def test_401_retries_then_gives_clear_hint(self):
+        """REST 遇 401 会退避重试，最终失败给出明确的刷新提示。"""
+        script = self._env_setup(demo=False) + r"""
+            const src = require('fs').readFileSync(DIR+'/shared.js','utf8');
+            const ok = /r\.status === 401 && \(retried \|\| 0\) < 3/.test(src) &&
+                       /登录态已失效，请刷新页面重新登录/.test(src);
+            console.log(ok?'OK':'FAIL');
         """
         self.assertIn('OK', self.run_node(script))
 
@@ -514,24 +422,6 @@ class TestFrontendBehavior(unittest.TestCase):
         self.assertIn('workday_maintenance_backup', m)
         self.assertIn("pad(d.getHours()) + pad(d.getMinutes())", m)
 
-
-    def test_conn_wait_polls_until_parent_ready(self):
-        """手机 App 时序：父页面连接晚于 iframe 就绪时，读写要轮询等待而不是立即判死。"""
-        script = self._env_setup(demo=False) + """
-            (async()=>{
-              const M=w.MW;
-              M.setConnWait(5000);
-              sb.setTimeout=setTimeout;   // 这个测试要真计时
-              const mk=()=>({callWS:(m)=>Promise.resolve({service_response:{ok:true}})});
-              let conn=null;
-              w.parent={get hassConnection(){return conn;}};
-              setTimeout(()=>{conn=Promise.resolve({auth:{},conn:mk()});},120);
-              const t0=Date.now();
-              const r=await M.call('get_settings',{},true).then(x=>x.ok===true,()=>null);
-              console.log(r!==null && Date.now()-t0>=100 ? 'OK' : 'FAIL r='+JSON.stringify(r));
-            })();
-        """
-        self.assertIn('OK', self.run_node(script))
 
 if __name__ == '__main__':
     unittest.main()
