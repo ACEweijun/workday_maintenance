@@ -318,10 +318,42 @@ class TestBackupAndMigration(unittest.TestCase):
                                       .read_text(encoding='utf-8')), {'d': 99})
 
     def test_migrate_fills_missing_structure(self):
-        import asyncio
-        out = asyncio.run(self.store._migrate_merged(0, {'workday': {'todos': []}}))
+        out = self.store._migrate_merged(0, {'workday': {'todos': []}})
         self.assertIn('custom_work', out['workday'])
         self.assertEqual(out['maintenance'], {'projects': []})
+
+    def test_store_migration_kwarg_matches_signature(self):
+        """Store 迁移参数按实际签名自动挑选：不认识的 kwarg 不能让集成起不来。"""
+        import inspect
+
+        store_mod = self.store
+
+        def with_store(cls):
+            store_mod.Store = cls
+            store_mod._STORE_ASYNC_MIGRATE = "async_migrate_func" in inspect.signature(cls.__init__).parameters
+            store_mod._STORE_SYNC_MIGRATE = "migrate_func" in inspect.signature(cls.__init__).parameters
+            made = store_mod._make_store(type('H', (), {})())
+            store_mod.Store = None
+            return made
+
+        class NewStore:  # 假设未来版本提供 async_migrate_func
+            def __init__(self, hass, version, key, *, async_migrate_func=None):
+                self.migrate = async_migrate_func
+
+        class MidStore:  # 历史上曾存在的同步 migrate_func
+            def __init__(self, hass, version, key, *, migrate_func=None):
+                self.migrate = migrate_func
+
+        class OldStore:  # 当前最新 HA：没有任何迁移参数
+            def __init__(self, hass, version, key):
+                self.migrate = None
+
+        self.assertIsNotNone(with_store(NewStore).migrate)
+        mid = with_store(MidStore)
+        self.assertIsNotNone(mid.migrate)
+        self.assertEqual(mid.migrate(0, {'workday': {}})['workday'].get('custom_work'), [])
+        self.assertIsNone(with_store(OldStore).migrate)
+        self.assertIsNone(store_mod.Store)
 
     def test_trash_normalize(self):
         self.assertEqual(self.store.normalize_trash(None), {'version': 1, 'items': []})

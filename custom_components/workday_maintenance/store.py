@@ -8,6 +8,7 @@
 
 from __future__ import annotations
 
+import inspect
 import json
 from pathlib import Path
 
@@ -56,11 +57,31 @@ def normalize(raw) -> dict:
     return data
 
 
-async def _migrate_merged(old_version: int, data: dict) -> dict:
-    """旧版本数据升级入口：目前只有 v1，先补齐缺省结构，后续加版本时在这里逐级升。"""
+def _migrate_merged(old_version: int, data: dict) -> dict:
+    """旧版本数据升级入口：目前只有 v1，先补齐缺省结构，后续加版本时在这里逐级升。
+
+    注意是同步函数：某些 HA 版本的 Store 若提供 migrate_func / async_migrate_func，
+    都能接收它；当前所有 HA 版本都没有迁移参数，此时靠 async_load 里的 normalize 兜底。
+    """
     if old_version < STORAGE_VERSION:
         data = normalize(data)
     return data
+
+
+# HA 的 Store.__init__ 实际签名随版本变化（当前最新版没有任何迁移参数）。
+# 按实际签名挑参数，避免集成传了不认识的 kwarg 起不来。
+_STORE_ASYNC_MIGRATE = "async_migrate_func" in inspect.signature(Store.__init__).parameters
+_STORE_SYNC_MIGRATE = "migrate_func" in inspect.signature(Store.__init__).parameters
+
+
+def _make_store(hass: HomeAssistant) -> Store:
+    """按当前 HA 版本挑选受支持的迁移参数；都没有就一个也不传。"""
+    kwargs = {}
+    if _STORE_ASYNC_MIGRATE:
+        kwargs["async_migrate_func"] = _migrate_merged
+    elif _STORE_SYNC_MIGRATE:
+        kwargs["migrate_func"] = _migrate_merged
+    return Store(hass, STORAGE_VERSION, STORAGE_KEY, **kwargs)
 
 
 def build_archive(raw: dict, exported_at: str) -> dict:
@@ -124,7 +145,7 @@ def write_backup_file(data: dict, folder, today: str) -> str:
 
 class MergedStore:
     def __init__(self, hass: HomeAssistant) -> None:
-        self._store = Store(hass, STORAGE_VERSION, STORAGE_KEY, async_migrate_func=_migrate_merged)
+        self._store = _make_store(hass)
 
     async def async_load(self) -> dict:
         return normalize(await self._store.async_load())
